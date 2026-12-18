@@ -37,7 +37,6 @@ jobs:
 
   deploy:
     needs: build
-    environment: production
     runs-on: [self-hosted, klaw-deploy]
     timeout-minutes: 10
     steps:

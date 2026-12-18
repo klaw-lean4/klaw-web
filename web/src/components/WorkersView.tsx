@@ -506,6 +506,62 @@ export function WorkersView() {
 
   return (
     <div className="space-y-5">
+      {/* Direct Worker GUI/TUI Binary & 1-Click Installer Download Card */}
+      <div className="rounded-2xl border border-primary/30 bg-card p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+            <Download className="w-4 h-4 text-primary shrink-0" />
+            <span className="truncate">원격 워커 단일 실행파일 · 원클릭 설치기</span>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Windows 네이티브 GUI + 시스템 트레이(.exe) 또는 Linux/macOS TUI·CLI 바이너리를 내려받아 포털 키만으로 바로 연결합니다.
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-mono text-muted-foreground">
+            <span className="rounded-lg border border-border bg-secondary/60 px-2 py-0.5 truncate max-w-full">
+              irm &quot;{serverUrl}/downloads/install-worker.ps1&quot; | iex
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(`irm "${serverUrl}/downloads/install-worker.ps1" | iex`);
+                setCopiedKey("win-install");
+                window.setTimeout(() => setCopiedKey(null), 1800);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-secondary px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary/80"
+            >
+              <Copy className="w-3 h-3" />
+              {copiedKey === "win-install" ? "복사됨" : "Windows 원클릭 복사"}
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <a
+            href="/downloads/klaw-worker-windows-x64.exe"
+            download="klaw-worker-windows-x64.exe"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-primary px-3.5 py-2 text-xs font-medium text-white hover:opacity-95"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Windows GUI (.exe)
+          </a>
+          <a
+            href="/downloads/klaw-worker-linux-x64"
+            download="klaw-worker-linux-x64"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-secondary px-3.5 py-2 text-xs font-medium text-foreground hover:bg-secondary/80"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            Linux (x64 TUI/CLI)
+          </a>
+          <a
+            href="/downloads/SHA256SUMS.txt"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 rounded-xl border border-border bg-secondary/60 px-3 py-2 text-xs font-mono text-muted-foreground hover:text-foreground"
+          >
+            SHA256
+          </a>
+        </div>
+      </div>
+
       {/* Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-2xl border border-border bg-card p-4">

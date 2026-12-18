@@ -5,6 +5,7 @@ import {
   Database,
   Gavel,
   Moon,
+  Rocket,
   Scale,
   Server,
   ShieldAlert,
@@ -15,6 +16,7 @@ import { CasesView } from "./components/CasesView";
 import { CorpusView } from "./components/CorpusView";
 import { LawFocusView } from "./components/LawFocusView";
 import { MetricsView } from "./components/MetricsView";
+import { OpsDeployModal } from "./components/OpsDeployModal";
 import { PipelineView } from "./components/PipelineView";
 import { WorkersView } from "./components/WorkersView";
 import { StudioThemeProvider, useStudioTheme } from "./theme";
@@ -32,6 +34,7 @@ const TABS: Array<{ id: TabId; label: string; shortLabel: string; icon: typeof S
 function PortalShell() {
   const [tab, setTab] = useState<TabId>("law-focus");
   const [liveApi, setLiveApi] = useState<boolean>(false);
+  const [opsOpen, setOpsOpen] = useState<boolean>(false);
   const { theme, toggleTheme } = useStudioTheme();
 
   useEffect(() => {
@@ -79,6 +82,16 @@ function PortalShell() {
 
           <button
             type="button"
+            onClick={() => setOpsOpen(true)}
+            aria-label="서버 배포 및 운영 패널 열기"
+            className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card/85 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-card"
+          >
+            <Rocket className="w-3.5 h-3.5 text-primary" />
+            <span className="hidden sm:inline">배포 · 운영</span>
+          </button>
+
+          <button
+            type="button"
             onClick={toggleTheme}
             aria-label={theme === "mist" ? "Obsidian Night 다크 모드로 전환" : "Silver-Mist 라이트 모드로 전환"}
             className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card/85 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-card"
@@ -123,7 +136,6 @@ function PortalShell() {
               onClick={() => setTab(t.id)}
               aria-current={active ? "page" : undefined}
               aria-label={t.label}
-              title={t.label}
               className={`flex items-center justify-center gap-1.5 rounded-full p-3 sm:px-3.5 sm:py-2 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 ${
                 active
                   ? "nr-liquid-btn-active"
@@ -137,6 +149,7 @@ function PortalShell() {
           );
         })}
       </nav>
+      <OpsDeployModal open={opsOpen} onClose={() => setOpsOpen(false)} />
     </div>
   );
 }
