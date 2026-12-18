@@ -1,16 +1,6 @@
 name: guide-pdf
 
 on:
-  push:
-    branches: [develop, main]
-    paths:
-      - "docs/guide/**"
-      - ".github/workflows/guide-pdf.yml"
-  pull_request:
-    branches: [develop, main]
-    paths:
-      - "docs/guide/**"
-      - ".github/workflows/guide-pdf.yml"
   workflow_dispatch:
 
 permissions:

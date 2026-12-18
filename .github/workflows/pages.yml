@@ -1,16 +1,6 @@
 name: pages
 
 on:
-  push:
-    branches: [main, develop]
-    paths:
-      - "site/**"
-      - ".github/workflows/pages.yml"
-  pull_request:
-    branches: [main, develop]
-    paths:
-      - "site/**"
-      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
