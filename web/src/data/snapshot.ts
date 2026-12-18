@@ -1,5 +1,10 @@
 import type {
   ArticleItem,
+  CaseDetail,
+  CaseSummary,
+  GraphLawEdge,
+  GraphLawNode,
+  LawGraphResponse,
   LawVersion,
   MetricsSummary,
   PipelineStatus,
@@ -44,6 +49,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2024-02-20",
     effective: "2024-08-21",
     valid: "[2024-08-21,)",
+    defect_count: 1,
+    grade_counts: { B: 1 },
   },
   {
     mst: "admrul:2000984",
@@ -54,6 +61,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2023-05-11",
     effective: "2023-05-11",
     valid: "[2023-05-11,)",
+    defect_count: 1,
+    grade_counts: { M: 1 },
   },
   {
     mst: "admrul:2083810",
@@ -64,6 +73,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2022-09-01",
     effective: "2022-09-01",
     valid: "[2022-09-01,)",
+    defect_count: 0,
+    grade_counts: {},
   },
   {
     mst: "admrul:2099110",
@@ -74,6 +85,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2024-05-17",
     effective: "2024-05-17",
     valid: "[2024-05-17,)",
+    defect_count: 1,
+    grade_counts: { C: 1 },
   },
   {
     mst: "law:001245",
@@ -84,6 +97,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2021-03-16",
     effective: "2021-03-16",
     valid: "[2021-03-16,)",
+    defect_count: 1,
+    grade_counts: { A: 1 },
   },
   {
     mst: "ordin:388001",
@@ -94,6 +109,8 @@ export const SNAPSHOT_LAWS: LawVersion[] = [
     promulgated: "2024-01-05",
     effective: "2024-01-05",
     valid: "[2024-01-05,)",
+    defect_count: 0,
+    grade_counts: {},
   },
 ];
 
@@ -347,5 +364,361 @@ export const SNAPSHOT_METRICS: MetricsSummary = {
     gpu_idle: 1,
     queued_jobs: 1,
     running_jobs: 1,
+  },
+};
+
+export function getSnapshotLawGraph(lawId: string, defectiveOnly = false): LawGraphResponse {
+  const centerLaw = SNAPSHOT_LAWS.find((l) => l.law_id === lawId) ?? SNAPSHOT_LAWS[0];
+  const center: GraphLawNode = {
+    law_id: centerLaw.law_id,
+    name: centerLaw.name,
+    level: centerLaw.level,
+    kind: centerLaw.kind,
+    relation: "center",
+    defect_count: centerLaw.defect_count ?? 0,
+    grade_counts: centerLaw.grade_counts ?? {},
+  };
+
+  const rawNeighbors: Array<{ node: GraphLawNode; edge: GraphLawEdge }> =
+    centerLaw.law_id === "law:001872"
+      ? [
+          {
+            node: {
+              law_id: "law:001245",
+              name: "주류제조관리사에 관한 규칙",
+              level: "총리령·부령",
+              kind: "law",
+              relation: "downstream",
+              defect_count: 1,
+              grade_counts: { A: 1 },
+            },
+            edge: {
+              from: "law:001872",
+              to: "law:001245",
+              relation: "downstream",
+              article_ref: "제20조 → 제5조",
+              has_defect: true,
+              grade: "A",
+              summary: "존재하지 않는 조·항 인용 결함 포함",
+            },
+          },
+          {
+            node: {
+              law_id: "admrul:2000984",
+              name: "국토교통부 부패신고 처리 및 신고자 보호 등에 관한 규정",
+              level: "행정규칙",
+              kind: "admrul",
+              relation: "downstream",
+              defect_count: 1,
+              grade_counts: { M: 1 },
+            },
+            edge: {
+              from: "law:001872",
+              to: "admrul:2000984",
+              relation: "downstream",
+              article_ref: "제21조의2 → 제2조",
+              has_defect: true,
+              grade: "M",
+              summary: "정의 불일치(공직자) 검토 대상",
+            },
+          },
+          {
+            node: {
+              law_id: "ordin:388001",
+              name: "고흥군 100원 택시 운행 및 이용주민 지원에 관한 조례",
+              level: "자치법규",
+              kind: "ordin",
+              relation: "downstream",
+              defect_count: 0,
+              grade_counts: {},
+            },
+            edge: {
+              from: "law:001872",
+              to: "ordin:388001",
+              relation: "downstream",
+              article_ref: "제20조 준용",
+              has_defect: false,
+            },
+          },
+        ]
+      : [
+          {
+            node: {
+              law_id: "law:001872",
+              name: "약사법",
+              level: "법률",
+              kind: "law",
+              relation: "upstream",
+              defect_count: 1,
+              grade_counts: { B: 1 },
+            },
+            edge: {
+              from: "law:001872",
+              to: centerLaw.law_id,
+              relation: "upstream",
+              article_ref: "상위 모법 위임",
+              has_defect: (centerLaw.defect_count ?? 0) > 0,
+              grade: Object.keys(centerLaw.grade_counts ?? {})[0],
+              summary:
+                (centerLaw.defect_count ?? 0) > 0
+                  ? "하위 법령 조문 정합성 검토 대상"
+                  : undefined,
+            },
+          },
+          {
+            node: {
+              law_id: "admrul:2099110",
+              name: "문화유산 및 미술품 물납 심의에 관한 규정",
+              level: "행정규칙",
+              kind: "admrul",
+              relation: "downstream",
+              defect_count: 1,
+              grade_counts: { C: 1 },
+            },
+            edge: {
+              from: centerLaw.law_id,
+              to: "admrul:2099110",
+              relation: "downstream",
+              article_ref: "제5조 참조",
+              has_defect: true,
+              grade: "C",
+              summary: "규범 충돌 후보 포함",
+            },
+          },
+          {
+            node: {
+              law_id: "admrul:2083810",
+              name: "강원지방우정청 CS강사 운영에 관한 지침",
+              level: "행정규칙",
+              kind: "admrul",
+              relation: "downstream",
+              defect_count: 0,
+              grade_counts: {},
+            },
+            edge: {
+              from: centerLaw.law_id,
+              to: "admrul:2083810",
+              relation: "downstream",
+              article_ref: "일반 참조",
+              has_defect: false,
+            },
+          },
+        ];
+
+  const total_neighbors = rawNeighbors.length;
+  const defective_neighbors = rawNeighbors.filter((n) => n.node.defect_count > 0).length;
+  const filtered = defectiveOnly
+    ? rawNeighbors.filter((n) => n.node.defect_count > 0)
+    : rawNeighbors;
+
+  return {
+    center,
+    nodes: filtered.map((n) => n.node),
+    edges: filtered.map((n) => n.edge),
+    total_neighbors,
+    defective_neighbors,
+  };
+}
+
+export const SNAPSHOT_CASES: CaseSummary[] = [
+  {
+    law_id: "prec:2019do1503",
+    case_no: "2019도1503",
+    case_name: "약사법위반",
+    court: "대법원",
+    decided_on: "2021-06-24",
+    judgment_type: "판결",
+    case_type: "형사",
+    holding_excerpt:
+      "약사 또는 한약사가 아닌 자가 약국을 개설·운영한 경우 구 약사법 제20조제1항 위반죄의 성립 범위와 면허 대여의 판단 기준.",
+  },
+  {
+    law_id: "prec:2020du41822",
+    case_no: "2020두41822",
+    case_name: "약국개설등록거부처분취소",
+    court: "대법원",
+    decided_on: "2022-03-17",
+    judgment_type: "판결",
+    case_type: "행정",
+    holding_excerpt:
+      "약사법 제20조제2항 및 제21조의2에 따른 약국 개설등록 수리 거부가 재량권 일탈·남용에 해당하는지 여부.",
+  },
+];
+
+export const SNAPSHOT_CASE_DETAILS: Record<string, CaseDetail> = {
+  "prec:2019do1503": {
+    law_id: "prec:2019do1503",
+    case_no: "2019도1503",
+    case_name: "약사법위반",
+    court: "대법원",
+    decided_on: "2021-06-24",
+    judgment_type: "판결",
+    case_type: "형사",
+    holding:
+      "약사 또는 한약사가 아닌 자가 약국 개설등록 명의를 빌려 실질적으로 약국을 경영한 경우 약사법 제20조제1항 위반에 해당한다.",
+    cited_statutes: "약사법 제20조제1항, 주류제조관리사에 관한 규칙 제5조",
+    cited_cases: "대법원 2020두41822 판결",
+    sections: [
+      {
+        title: "판결요지",
+        text: "약국 개설 자격 제한은 국민 보건에 미치는 중대한 영향을 고려한 강행규정이므로, 실질적 운영 주체가 무자격자인 경우 형사 책임을 면할 수 없다.",
+      },
+    ],
+    cited_laws: [
+      { law_id: "law:001872", name: "약사법", kind: "law", level: "법률" },
+      { law_id: "law:001245", name: "주류제조관리사에 관한 규칙", kind: "law", level: "총리령·부령" },
+    ],
+    findings: [SNAPSHOT_FINDINGS[2], SNAPSHOT_FINDINGS[3]],
+    statutory_audit: {
+      overall_verdict: "defect_or_divergence",
+      this_case_outcome: "negative",
+      this_case_outcome_label: "유죄 확정 · 처분 유지",
+      summary_counts: {
+        cited_articles: 2,
+        valid_count: 1,
+        defect_or_missing_count: 1,
+        omitted_hint_count: 1,
+        divergent_peer_cases: 1,
+      },
+      statute_checks: [
+        {
+          raw_citation: "약사법 제20조제1항",
+          resolved_law_id: "law:001872",
+          law_name: "약사법",
+          article_label: "제20조(약국 개설등록)",
+          status: "valid",
+          status_reason: "현행 조문과 정확히 일치하며 인용 결함이 없습니다.",
+          article_excerpt:
+            "① 약사 또는 한약사가 아니면 약국을 개설할 수 없다. ② 약국을 개설하려는 자는 보건복지부령으로 정하는 바에 따라 시장·군수·구청장에게 개설등록을 하여야 한다.",
+          article_findings: [],
+          omitted_related: [
+            {
+              kind: "연관 조문",
+              label: "약사법 제21조의2(한약사의 개설 등)",
+              law_id: "law:001872",
+              reason: "개설등록 수리 요건 및 한약사 범위와 직접 연동되는 단서·연관 조문입니다.",
+              excerpt: "② 이 법에 적합한 신고를 받은 경우에는 약국 개설등록을 수리하여야 한다.",
+            },
+          ],
+        },
+        {
+          raw_citation: "주류제조관리사에 관한 규칙 제5조",
+          resolved_law_id: "law:001245",
+          law_name: "주류제조관리사에 관한 규칙",
+          article_label: "제5조(학과시험의 면제)",
+          status: "defect_in_statute",
+          status_reason: "인용된 조문 내부에 등급 A(존재하지 않는 조·항 인용) 결함이 존재합니다.",
+          article_excerpt:
+            "「주세법」 제19조제6항 단서에 따라 학과시험을 면제받으려는 사람은 별지 서식의 신청서를 제출하여야 한다.",
+          article_findings: [SNAPSHOT_FINDINGS[2]],
+          omitted_related: [],
+        },
+      ],
+      peer_comparisons: [
+        {
+          shared_citation: "약사법 제20조",
+          law_name: "약사법",
+          same_outcome_count: 0,
+          divergent_outcome_count: 1,
+          peers: [
+            {
+              law_id: "prec:2020du41822",
+              case_no: "2020두41822",
+              case_name: "약국개설등록거부처분취소",
+              court: "대법원",
+              decided_on: "2022-03-17",
+              outcome: "positive",
+              outcome_label: "처분 취소 · 원고 승소",
+              is_divergent: true,
+              shared_citation: "약사법 제20조",
+              holding_excerpt:
+                "법령상 요건을 충족한 개설등록 신청을 합리적 근거 없이 거부한 처분은 위법하여 취소되어야 한다.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  "prec:2020du41822": {
+    law_id: "prec:2020du41822",
+    case_no: "2020두41822",
+    case_name: "약국개설등록거부처분취소",
+    court: "대법원",
+    decided_on: "2022-03-17",
+    judgment_type: "판결",
+    case_type: "행정",
+    holding:
+      "약사법 제20조 및 제21조의2 요건을 갖춘 약국 개설등록 신청에 대한 거부처분은 기속행위 법리에 반하여 위법하다.",
+    cited_statutes: "약사법 제20조제2항, 약사법 제21조의2",
+    cited_cases: "대법원 2019도1503 판결",
+    sections: [
+      {
+        title: "판결요지",
+        text: "법률에 적합한 개설등록 신청이 있는 경우 행정청은 별도의 공익적 제한 사유가 없는 한 등록을 수리하여야 한다.",
+      },
+    ],
+    cited_laws: [{ law_id: "law:001872", name: "약사법", kind: "law", level: "법률" }],
+    findings: [SNAPSHOT_FINDINGS[3]],
+    statutory_audit: {
+      overall_verdict: "needs_attention",
+      this_case_outcome: "positive",
+      this_case_outcome_label: "처분 취소 · 원고 승소",
+      summary_counts: {
+        cited_articles: 2,
+        valid_count: 2,
+        defect_or_missing_count: 0,
+        omitted_hint_count: 0,
+        divergent_peer_cases: 1,
+      },
+      statute_checks: [
+        {
+          raw_citation: "약사법 제20조제2항",
+          resolved_law_id: "law:001872",
+          law_name: "약사법",
+          article_label: "제20조(약국 개설등록)",
+          status: "valid",
+          status_reason: "현행 조문과 일치하며 형식 결함이 없습니다.",
+          article_excerpt:
+            "② 약국을 개설하려는 자는 보건복지부령으로 정하는 바에 따라 시장·군수·구청장에게 개설등록을 하여야 한다.",
+          article_findings: [],
+          omitted_related: [],
+        },
+        {
+          raw_citation: "약사법 제21조의2",
+          resolved_law_id: "law:001872",
+          law_name: "약사법",
+          article_label: "제21조의2(한약사의 개설 등)",
+          status: "valid",
+          status_reason: "Lean 4 적합 조건 해소(등급 B) 증명이 완료된 조문입니다.",
+          article_excerpt:
+            "① 약사 또는 한약사가 아니면 약국을 개설할 수 없다. ② 이 법에 적합한 신고를 받은 경우에는 약국 개설등록을 수리하여야 한다.",
+          article_findings: [SNAPSHOT_FINDINGS[3]],
+          omitted_related: [],
+        },
+      ],
+      peer_comparisons: [
+        {
+          shared_citation: "약사법 제20조",
+          law_name: "약사법",
+          same_outcome_count: 0,
+          divergent_outcome_count: 1,
+          peers: [
+            {
+              law_id: "prec:2019do1503",
+              case_no: "2019도1503",
+              case_name: "약사법위반",
+              court: "대법원",
+              decided_on: "2021-06-24",
+              outcome: "negative",
+              outcome_label: "유죄 확정 · 처분 유지",
+              is_divergent: true,
+              shared_citation: "약사법 제20조",
+              holding_excerpt:
+                "약사 또는 한약사가 아닌 자가 약국을 개설·운영한 경우 약사법 제20조제1항 위반죄가 성립한다.",
+            },
+          ],
+        },
+      ],
+    },
   },
 };
