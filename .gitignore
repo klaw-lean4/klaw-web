@@ -1,0 +1,21 @@
+# Node / Vite / Playwright
+web/node_modules/
+web/dist/
+web/test-results/
+web/playwright-report/
+web/.playwright/
+
+# Jekyll / Pages
+_site/
+site/_site/
+.jekyll-cache/
+site/.jekyll-cache/
+
+# Guide PDF outputs
+docs/guide/pdf/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.tsbuildinfo

@@ -1,0 +1,49 @@
+name: guide-pdf
+
+on:
+  push:
+    branches: [develop, main]
+    paths:
+      - "docs/guide/**"
+      - ".github/workflows/guide-pdf.yml"
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - "docs/guide/**"
+      - ".github/workflows/guide-pdf.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-pdf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.100.1
+      - name: Install klaw-tools
+        run: cargo install --git https://github.com/klaw-lean4/klaw --tag v0.1.0 klaw-tools --locked
+      - name: Check guide format, pairs, and index
+        run: klaw-tools guide-check
+      - name: Install pandoc, XeLaTeX, and CJK fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             pandoc texlive-xetex texlive-latex-recommended texlive-fonts-recommended lmodern             fonts-noto-cjk fonts-dejavu-core
+      - name: Build Korean and English guide PDFs
+        run: klaw-tools guide-build
+      - name: Verify PDF manifest hash
+        run: klaw-tools guide-check --check-pdf
+      - name: Upload PDF artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: klaw-guide-pdf
+          path: |
+            docs/guide/pdf/klaw-guide-ko.pdf
+            docs/guide/pdf/klaw-guide-en.pdf
+          if-no-files-found: error
