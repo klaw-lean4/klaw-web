@@ -1,11 +1,14 @@
 import {
   SNAPSHOT_ARTICLES,
+  SNAPSHOT_CASES,
+  SNAPSHOT_CASE_DETAILS,
   SNAPSHOT_FINDINGS,
   SNAPSHOT_LAWS,
   SNAPSHOT_METRICS,
   SNAPSHOT_PIPELINE,
   SNAPSHOT_REVIEWS,
   SNAPSHOT_WORKERS,
+  getSnapshotLawGraph,
 } from "../data/snapshot";
 import type {
   ArticleItem,
@@ -13,6 +16,7 @@ import type {
   CaseListResponse,
   FindingDetail,
   ImpactClosureResponse,
+  LawGraphResponse,
   LawVersion,
   MetricsSummary,
   PipelineStatus,
@@ -48,10 +52,16 @@ export async function checkBackendHealth(): Promise<boolean> {
   return backendOnline;
 }
 
-export async function searchLaws(query: string, kind: string): Promise<LawVersion[]> {
+export async function searchLaws(
+  query: string,
+  kind: string,
+  options?: { defectiveOnly?: boolean; grade?: string }
+): Promise<LawVersion[]> {
   const params = new URLSearchParams();
   if (query.trim()) params.set("q", query.trim());
   if (kind && kind !== "all") params.set("kind", kind);
+  if (options?.defectiveOnly) params.set("defective_only", "true");
+  if (options?.grade && options.grade !== "ALL") params.set("grade", options.grade);
   const live = await fetchJson<LawVersion[]>(`/v1/laws?${params.toString()}`);
   if (live) return live;
 
@@ -63,8 +73,25 @@ export async function searchLaws(query: string, kind: string): Promise<LawVersio
       l.name.toLowerCase().includes(q) ||
       l.law_id.toLowerCase().includes(q) ||
       l.level.toLowerCase().includes(q);
-    return kindOk && textOk;
+    const defectOk = !options?.defectiveOnly || (l.defect_count ?? 0) > 0;
+    const gradeOk =
+      !options?.grade ||
+      options.grade === "ALL" ||
+      ((l.grade_counts?.[options.grade] ?? 0) > 0);
+    return kindOk && textOk && defectOk && gradeOk;
   });
+}
+
+export async function getLawGraph(
+  lawId: string,
+  defectiveOnly = false
+): Promise<LawGraphResponse> {
+  const qs = defectiveOnly ? "?defective_only=true" : "?defective_only=false";
+  const live = await fetchJson<LawGraphResponse>(
+    `/v1/laws/${encodeURIComponent(lawId)}/graph${qs}`
+  );
+  if (live) return live;
+  return getSnapshotLawGraph(lawId, defectiveOnly);
 }
 
 export async function getLawArticles(lawId: string, asOf?: string): Promise<ArticleItem[]> {
@@ -99,15 +126,44 @@ export async function listFindings(lawId?: string, grade?: string): Promise<Veri
   });
 }
 
-/** 발견 상세 조회. 실패 시 예외를 던져 모달이 오류 상태를 표시하게 한다 (#918). */
+const GRADE_LABEL_MAP: Record<string, string> = {
+  A: "인용·형식 결함",
+  B: "적합 조건 해소 (증명 완료)",
+  C: "규범 충돌 후보",
+  M: "정의 불일치·기타",
+};
+
+/** 발견 상세 조회. 오프라인 스냅샷 모드에서는 스냅샷에서 합성하고, 라이브 실패 시 예외를 던진다 (#918). */
 export async function getFindingDetail(id: string | number): Promise<FindingDetail> {
-  const res = await fetch(`/v1/findings/${encodeURIComponent(String(id))}`, {
-    headers: { "Content-Type": "application/json" },
-  });
-  if (!res.ok) {
-    throw new Error(`상세 조회 실패 (HTTP ${res.status})`);
+  if (backendOnline !== false) {
+    try {
+      const res = await fetch(`/v1/findings/${encodeURIComponent(String(id))}`, {
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.ok) {
+        return (await res.json()) as FindingDetail;
+      }
+      if (backendOnline === true) {
+        throw new Error(`상세 조회 실패 (HTTP ${res.status})`);
+      }
+    } catch (err) {
+      if (backendOnline === true) throw err;
+    }
   }
-  return (await res.json()) as FindingDetail;
+  const snap = SNAPSHOT_FINDINGS.find((f) => String(f.id) === String(id));
+  if (snap) {
+    return {
+      ...snap,
+      grade_label: GRADE_LABEL_MAP[snap.grade] ?? `등급 ${snap.grade}`,
+      places: (snap.places ?? []).map((p) => ({
+        law: p.law,
+        resolved_law_id: p.law_id,
+        art: p.art,
+        quote: p.quote,
+      })),
+    };
+  }
+  throw new Error("상세 정보를 찾을 수 없습니다.");
 }
 
 export async function getPipelineStatus(): Promise<PipelineStatus> {
@@ -340,11 +396,28 @@ export async function searchCases(
   if (query.trim()) params.set("q", query.trim());
   params.set("limit", String(limit));
   params.set("offset", String(offset));
-  return fetchJson<CaseListResponse>(`/v1/cases?${params.toString()}`);
+  const live = await fetchJson<CaseListResponse>(`/v1/cases?${params.toString()}`);
+  if (live) return live;
+
+  const q = query.trim().toLowerCase();
+  const filtered = SNAPSHOT_CASES.filter(
+    (c) =>
+      !q ||
+      c.case_no.toLowerCase().includes(q) ||
+      c.case_name.toLowerCase().includes(q) ||
+      c.court.toLowerCase().includes(q) ||
+      c.holding_excerpt.toLowerCase().includes(q)
+  );
+  return {
+    total: filtered.length,
+    items: filtered.slice(offset, offset + limit),
+  };
 }
 
 export async function getCaseDetail(lawId: string): Promise<CaseDetail | null> {
-  return fetchJson<CaseDetail>(`/v1/cases/${encodeURIComponent(lawId)}`);
+  const live = await fetchJson<CaseDetail>(`/v1/cases/${encodeURIComponent(lawId)}`);
+  if (live) return live;
+  return SNAPSHOT_CASE_DETAILS[lawId] ?? null;
 }
 
 export interface DeleteWorkerResult {

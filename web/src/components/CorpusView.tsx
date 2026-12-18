@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
-import { Filter, ShieldAlert } from "lucide-react";
+import { Filter, Search, ShieldAlert } from "lucide-react";
 import { listFindings } from "../api/client";
 import type { VerifyFinding } from "../types";
 import { HelpHint } from "./HelpHint";
 import { FindingDetailModal } from "./FindingDetailModal";
 
 const GRADES = ["ALL", "A", "B", "C", "M"] as const;
+const PAGE_SIZE = 50;
 
 // 결함 단정이 아닌 기계적 검토 신호. 삭제하지 않고 배지로 분리 표시한다.
 const SIGNAL_KINDS = new Set(["paraJump", "itemJump", "delegationUnreceived"]);
@@ -38,12 +39,18 @@ const GRADE_META: Record<
 
 export function CorpusView() {
   const [grade, setGrade] = useState<string>("ALL");
+  const [query, setQuery] = useState<string>("");
+  const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
   const [allFindings, setAllFindings] = useState<VerifyFinding[]>([]);
   const [selected, setSelected] = useState<VerifyFinding | null>(null);
 
   useEffect(() => {
     void listFindings(undefined, "ALL").then(setAllFindings);
   }, []);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [grade, query]);
 
   const gradeCounts = useMemo(() => {
     const counts = { A: 0, B: 0, C: 0, M: 0 };
@@ -55,9 +62,25 @@ export function CorpusView() {
 
   const totalCount = Math.max(1, allFindings.length);
   const filtered = useMemo(() => {
-    if (grade === "ALL") return allFindings;
-    return allFindings.filter((f) => f.grade === grade);
-  }, [allFindings, grade]);
+    const q = query.trim().toLowerCase();
+    return allFindings.filter((f) => {
+      if (grade !== "ALL" && f.grade !== grade) return false;
+      if (!q) return true;
+      return (
+        (f.law_name ?? "").toLowerCase().includes(q) ||
+        f.law_id.toLowerCase().includes(q) ||
+        f.summary.toLowerCase().includes(q) ||
+        f.finding_kind.toLowerCase().includes(q) ||
+        f.lean_theorem.toLowerCase().includes(q)
+      );
+    });
+  }, [allFindings, grade, query]);
+
+  const visibleFindings = useMemo(
+    () => filtered.slice(0, visibleCount),
+    [filtered, visibleCount]
+  );
+  const remaining = Math.max(0, filtered.length - visibleFindings.length);
 
   return (
     <div className="space-y-4">
@@ -86,6 +109,19 @@ export function CorpusView() {
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Keyword Search */}
+        <div className="relative">
+          <Search className="w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="법령명, law_id, 발견 요약, Lean 4 정리명 검색..."
+            aria-label="코퍼스 발견 키워드 검색"
+            className="w-full rounded-xl border border-input bg-secondary/70 pl-9 pr-3 py-2 text-xs sm:text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
+          />
         </div>
 
         {/* Grade Distribution Stacked Bar */}
@@ -130,45 +166,69 @@ export function CorpusView() {
                 </button>
               ))}
             </div>
-            <span className="font-mono tabular-nums">총 {allFindings.length}건</span>
+            <span className="font-mono tabular-nums">
+              표시 {visibleFindings.length.toLocaleString()} / 필터 {filtered.length.toLocaleString()}건 (전체{" "}
+              {allFindings.length.toLocaleString()}건)
+            </span>
           </div>
         </div>
       </div>
 
       {/* Findings Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {filtered.map((f) => (
+      {visibleFindings.length === 0 ? (
+        <div className="rounded-2xl border border-border bg-card p-8 text-center text-xs text-muted-foreground">
+          검색 조건에 해당하는 발견이 없습니다.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {visibleFindings.map((f) => (
+            <button
+              key={String(f.id)}
+              type="button"
+              onClick={() => setSelected(f)}
+              aria-label={`${f.law_name ?? f.law_id} 발견 상세 보기`}
+              className="rounded-2xl border border-border bg-card p-4 space-y-2 min-w-0 text-left cursor-pointer transition-colors hover:border-primary/40 focus-visible:outline-2 focus-visible:outline-primary"
+            >
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <span
+                  className={`rounded-md border px-2 py-0.5 text-xs font-semibold truncate ${
+                    GRADE_META[f.grade]?.badge ?? "bg-primary/15 text-primary border-primary/30"
+                  }`}
+                >
+                  등급 {f.grade} · {f.finding_kind}
+                  {SIGNAL_KINDS.has(f.finding_kind) ? " · 기계적 신호" : ""}
+                </span>
+                <span className="text-[11px] font-mono text-muted-foreground shrink-0">
+                  {f.law_id}
+                </span>
+              </div>
+              <div className="text-sm font-semibold text-card-foreground truncate">
+                {f.law_name ?? f.law_id}
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed break-words">
+                {f.summary}
+                {(f.merged_count ?? 1) > 1 ? ` · 동일 발견 ${f.merged_count}건 합침` : ""}
+              </p>
+              <div className="pt-1 text-[11px] font-mono text-muted-foreground flex items-center justify-between gap-2 min-w-0">
+                <span className="truncate">{f.lean_theorem}</span>
+                <span className="shrink-0 tabular-nums">{f.snap_date}</span>
+              </div>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {remaining > 0 && (
+        <div className="flex justify-center pt-1">
           <button
-            key={String(f.id)}
             type="button"
-            onClick={() => setSelected(f)}
-            aria-label={`${f.law_name ?? f.law_id} 발견 상세 보기`}
-            className="rounded-2xl border border-border bg-card p-4 space-y-2 min-w-0 text-left cursor-pointer transition-colors hover:border-primary/40 focus-visible:outline-2 focus-visible:outline-primary"
+            onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+            className="rounded-xl border border-border bg-card hover:border-primary/50 px-5 py-2 text-xs font-semibold text-card-foreground transition-colors"
           >
-            <div className="flex items-center justify-between gap-2 min-w-0">
-              <span
-                className={`rounded-md border px-2 py-0.5 text-xs font-semibold truncate ${
-                  GRADE_META[f.grade]?.badge ?? "bg-primary/15 text-primary border-primary/30"
-                }`}
-              >
-                등급 {f.grade} · {f.finding_kind}
-                {SIGNAL_KINDS.has(f.finding_kind) ? " · 기계적 신호" : ""}
-              </span>
-              <span className="text-[11px] font-mono text-muted-foreground shrink-0">
-                {f.law_id}
-              </span>
-            </div>
-            <div className="text-sm font-semibold text-card-foreground truncate">
-              {f.law_name ?? f.law_id}
-            </div>
-            <p className="text-xs text-muted-foreground leading-relaxed">{f.summary}{(f.merged_count ?? 1) > 1 ? ` · 동일 발견 ${f.merged_count}건 합침` : ""}</p>
-            <div className="pt-1 text-[11px] font-mono text-muted-foreground flex items-center justify-between gap-2 min-w-0">
-              <span className="truncate">{f.lean_theorem}</span>
-              <span className="shrink-0 tabular-nums">{f.snap_date}</span>
-            </div>
+            더 보기 ({Math.min(PAGE_SIZE, remaining).toLocaleString()}건 추가 · 남은 {remaining.toLocaleString()}건)
           </button>
-        ))}
-      </div>
+        </div>
+      )}
 
       {selected && (
         <FindingDetailModal finding={selected} onClose={() => setSelected(null)} />

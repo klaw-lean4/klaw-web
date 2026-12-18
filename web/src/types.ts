@@ -18,6 +18,36 @@ export interface LawVersion {
   promulgated: string | null;
   effective: string;
   valid: string;
+  defect_count?: number;
+  grade_counts?: Record<string, number>;
+}
+
+export interface GraphLawNode {
+  law_id: string;
+  name: string;
+  level: string;
+  kind: string;
+  relation: "center" | "upstream" | "downstream" | string;
+  defect_count: number;
+  grade_counts: Record<string, number>;
+}
+
+export interface GraphLawEdge {
+  from: string;
+  to: string;
+  relation: string;
+  article_ref: string;
+  has_defect: boolean;
+  grade?: string;
+  summary?: string;
+}
+
+export interface LawGraphResponse {
+  center: GraphLawNode;
+  nodes: GraphLawNode[];
+  edges: GraphLawEdge[];
+  total_neighbors: number;
+  defective_neighbors: number;
 }
 
 export interface ArticleItem {
@@ -223,6 +253,62 @@ export interface CaseCitedLaw {
   level: string;
 }
 
+export interface OmittedRelatedHint {
+  kind: string;
+  label: string;
+  law_id: string;
+  reason: string;
+  excerpt: string;
+}
+
+export interface StatuteUsageCheck {
+  raw_citation: string;
+  resolved_law_id: string;
+  law_name: string;
+  article_label: string;
+  status: "valid" | "defect_in_statute" | "missing_or_amended" | "unmatched_law";
+  status_reason: string;
+  article_excerpt: string;
+  article_findings: VerifyFinding[];
+  omitted_related: OmittedRelatedHint[];
+}
+
+export interface PeerCaseComparison {
+  law_id: string;
+  case_no: string;
+  case_name: string;
+  court: string;
+  decided_on: string | null;
+  outcome: "positive" | "negative" | "neutral";
+  outcome_label: string;
+  is_divergent: boolean;
+  shared_citation: string;
+  holding_excerpt: string;
+}
+
+export interface PeerComparisonGroup {
+  shared_citation: string;
+  law_name: string;
+  same_outcome_count: number;
+  divergent_outcome_count: number;
+  peers: PeerCaseComparison[];
+}
+
+export interface CaseStatutoryAudit {
+  overall_verdict: "all_valid" | "needs_attention" | "defect_or_divergence";
+  this_case_outcome: "positive" | "negative" | "neutral";
+  this_case_outcome_label: string;
+  summary_counts: {
+    cited_articles: number;
+    valid_count: number;
+    defect_or_missing_count: number;
+    omitted_hint_count: number;
+    divergent_peer_cases: number;
+  };
+  statute_checks: StatuteUsageCheck[];
+  peer_comparisons: PeerComparisonGroup[];
+}
+
 export interface CaseDetail {
   law_id: string;
   case_no: string;
@@ -237,4 +323,5 @@ export interface CaseDetail {
   sections: CaseSection[];
   cited_laws: CaseCitedLaw[];
   findings: VerifyFinding[];
+  statutory_audit?: CaseStatutoryAudit;
 }
