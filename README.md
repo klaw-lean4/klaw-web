@@ -27,7 +27,7 @@ bash scripts/check.sh
 ## Contracts & Related Repositories
 
 - API specification: [`klaw-lean4/klaw-spec`](https://github.com/klaw-lean4/klaw-spec) (`openapi/v1/openapi.yaml`)
-- Core compiler & tools: [`klaw-lean4/klaw`](https://github.com/klaw-lean4/klaw)
+- Core compiler & tools: [`klaw-lean4/klaw-lean4`](https://github.com/klaw-lean4/klaw-lean4)
 
 ## License
 
