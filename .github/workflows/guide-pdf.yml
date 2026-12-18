@@ -1,16 +1,6 @@
 name: guide-pdf
 
 on:
-  push:
-    branches: [develop, main]
-    paths:
-      - "docs/guide/**"
-      - ".github/workflows/guide-pdf.yml"
-  pull_request:
-    branches: [develop, main]
-    paths:
-      - "docs/guide/**"
-      - ".github/workflows/guide-pdf.yml"
   workflow_dispatch:
 
 permissions:
@@ -28,7 +18,7 @@ jobs:
         with:
           toolchain: 1.100.1
       - name: Install klaw-tools
-        run: cargo install --git https://github.com/klaw-lean4/klaw --tag v0.1.0 klaw-tools --locked
+        run: RUSTFLAGS="" cargo install --git https://github.com/klaw-lean4/klaw-lean4 --branch main klaw-tools --locked
       - name: Check guide format, pairs, and index
         run: klaw-tools guide-check
       - name: Install pandoc, XeLaTeX, and CJK fonts
