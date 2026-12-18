@@ -32,7 +32,7 @@ jobs:
         with:
           toolchain: 1.100.1
       - name: Install klaw-tools
-        run: cargo install --git https://github.com/klaw-lean4/klaw --tag v0.1.0 klaw-tools --locked
+        run: cargo install --git https://github.com/klaw-lean4/klaw-lean4 --tag v0.1.0 klaw-tools --locked
       - name: Configure Pages
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/configure-pages@v6
