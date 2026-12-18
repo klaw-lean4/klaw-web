@@ -11,7 +11,7 @@
 ## External Contracts
 
 - **Consumes**: `klaw-spec/openapi/v1/openapi.yaml` (REST API schema for `klaw-serve` endpoints consumed by `web/src/api/client.ts`).
-- **Build Tools**: `klaw-tools` from `klaw-lean4/klaw@v0.1.0` for guide validation/PDF generation and site data generation.
+- **Build Tools**: `klaw-tools` from `klaw-lean4/klaw-lean4@v0.1.0` for guide validation/PDF generation and site data generation.
 - **Governance**: `klaw-gov` from `klaw-lean4/klaw-spec@v0.1.0`.
 
 ## Verification
