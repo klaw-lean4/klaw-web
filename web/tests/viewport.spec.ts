@@ -28,6 +28,7 @@ const EXTERNAL_STYLES = /^https?:\/\/(cdn\.jsdelivr\.net|fonts\.googleapis\.com|
 /** 탭 라벨은 도크 버튼의 `aria-label` 과 같고, 그 탭이 그려지면 화면에 있어야 하는 문구를 함께 둔다. */
 const TABS = [
   { label: "특정 법률 중점 검토", expect: "약사법" },
+  { label: "판례 검토", expect: "판례 검토" },
   { label: "원격 워커 · GPU 배치", expect: "원격 워커 노드 및 유휴 VRAM 게이트" },
   { label: "2-Plane · Lean 4 인증서", expect: "2-Plane 검증 파이프라인 흐름도" },
   { label: "코퍼스 · 발견 탐색", expect: "코퍼스 검증 발견 탐색" },
