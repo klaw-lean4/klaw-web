@@ -919,26 +919,23 @@
       "order": 17,
       "sources": [
         "README.md",
-        "rust/klaw-audit/src/main.rs",
-        "rust/klaw-build/src/main.rs",
-        "rust/klaw-tools/src/guide_build.rs",
-        "rust/klaw-tools/src/guide_check.rs",
-        "rust/klaw-tools/src/render_review.rs",
-        "scripts/check.sh",
-        "scripts/check_runner.sh",
-        "tests/test_check_runner.sh"
+        "crates/klaw-build/src/main.rs",
+        "crates/klaw-tools/src/guide_build.rs",
+        "crates/klaw-tools/src/guide_check.rs",
+        "crates/klaw-tools/src/render_review.rs",
+        "scripts/check.sh"
       ],
       "summary": {
-        "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.",
-        "ko": "Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다."
+        "en": "Prerequisites (Rust 1.100.1, Lean 4 v4.35.0), full builds with all-source XML audits, targeted slices, check.sh, sample builds, review cards, and guide maintenance.",
+        "ko": "Rust와 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 검토 카드와 해설서 PDF 갱신을 안내합니다."
       },
       "title": {
         "en": "Running It Yourself",
         "ko": "직접 실행해 보기"
       },
       "updated": {
-        "en": "2026-12-17",
-        "ko": "2026-12-17"
+        "en": "2026-12-19",
+        "ko": "2026-12-19"
       }
     },
     {
@@ -1015,10 +1012,10 @@
       "sources": [
         "AGENTS.md",
         "README.md",
+        "crates/klaw-build/src/main.rs",
         "docs/RIGOR.md",
         "lean/KLawC/Core/Deontic.lean",
-        "lean/KLawC/Core/Refs.lean",
-        "rust/klaw-build/src/main.rs"
+        "lean/KLawC/Core/Refs.lean"
       ],
       "summary": {
         "en": "Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.",
@@ -1029,8 +1026,8 @@
         "ko": "용어집"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-19",
+        "ko": "2026-12-19"
       }
     },
     {
@@ -1057,23 +1054,23 @@
       "sources": [
         "AGENTS.md",
         "README.md",
+        "crates/klaw-tools/src/guide_build.rs",
+        "crates/klaw-tools/src/guide_check.rs",
         "docs/REVIEW.md",
         "docs/RIGOR.md",
-        "docs/guide/MAINTAINING.md",
-        "rust/klaw-tools/src/guide_build.rs",
-        "rust/klaw-tools/src/guide_check.rs"
+        "docs/guide/MAINTAINING.md"
       ],
       "summary": {
-        "en": "Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, dual linkers, truncation, and contributing.",
-        "ko": "LLM을 쓰지 않는 이유, '확정 모순 0건'의 의미, 법률가와의 관계, 원문 데이터가 없는 이유, 등급, 두 링커, 읽기 절단, 기여 방법 등 자주 나오는 질문에 답합니다."
+        "en": "Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, cross-verification, truncation, and contributing.",
+        "ko": "LLM을 쓰지 않는 이유, '확정 모순 0건'의 의미, 법률가와의 관계, 원문 데이터가 없는 이유, 등급, 교차 검증, 읽기 절단, 기여 방법 등 자주 나오는 질문에 답합니다."
       },
       "title": {
         "en": "Frequently Asked Questions",
         "ko": "자주 묻는 질문"
       },
       "updated": {
-        "en": "2026-12-17",
-        "ko": "2026-12-17"
+        "en": "2026-12-19",
+        "ko": "2026-12-19"
       }
     }
   ],
@@ -1102,6 +1099,21 @@
       "glossary",
       "overview",
       "preface",
+      "quickstart-and-ops"
+    ],
+    "crates/klaw-build/src/main.rs": [
+      "glossary",
+      "quickstart-and-ops"
+    ],
+    "crates/klaw-tools/src/guide_build.rs": [
+      "faq",
+      "quickstart-and-ops"
+    ],
+    "crates/klaw-tools/src/guide_check.rs": [
+      "faq",
+      "quickstart-and-ops"
+    ],
+    "crates/klaw-tools/src/render_review.rs": [
       "quickstart-and-ops"
     ],
     "docs/BRAINSTORMING.md": [
@@ -1285,7 +1297,6 @@
     "rust/klaw-audit/src/main.rs": [
       "grades-and-outputs",
       "pipeline",
-      "quickstart-and-ops",
       "trust-and-limits"
     ],
     "rust/klaw-build/README.md": [
@@ -1297,11 +1308,9 @@
     ],
     "rust/klaw-build/src/main.rs": [
       "generated-lean",
-      "glossary",
       "grades-and-outputs",
       "law-basics",
       "pipeline",
-      "quickstart-and-ops",
       "structure-checks"
     ],
     "rust/klaw-check/src/lib.rs": [
@@ -1360,20 +1369,11 @@
     "rust/klaw-tables/src/ktrty.rs": [
       "structure-checks"
     ],
-    "rust/klaw-tools/src/guide_build.rs": [
-      "faq",
-      "quickstart-and-ops"
-    ],
-    "rust/klaw-tools/src/guide_check.rs": [
-      "faq",
-      "quickstart-and-ops"
-    ],
     "rust/klaw-tools/src/propose_norm_rules.rs": [
       "sentence-layer"
     ],
     "rust/klaw-tools/src/render_review.rs": [
-      "grades-and-outputs",
-      "quickstart-and-ops"
+      "grades-and-outputs"
     ],
     "rust/klaw-xml/src/lib.rs": [
       "sentence-layer"
@@ -1398,7 +1398,6 @@
     ],
     "scripts/check_runner.sh": [
       "lean-basics",
-      "quickstart-and-ops",
       "trust-and-limits"
     ],
     "scripts/lake_gate.sh": [
@@ -1417,7 +1416,6 @@
     ],
     "tests/test_check_runner.sh": [
       "lean-basics",
-      "quickstart-and-ops",
       "trust-and-limits"
     ]
   }
