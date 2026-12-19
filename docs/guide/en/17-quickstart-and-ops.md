@@ -36,7 +36,7 @@ keywords:
 bash scripts/check.sh
 
 # End-to-end sample run + Lean kernel verification
-klaw-build raw --raw tests/samples/sample --out /tmp/kx
+klaw-build all --raw tests/samples/sample --out /tmp/kx
 cd /tmp/kx/lean && lake build
 
 # Kernel-only, independent kernel replay, and pilot-only builds
@@ -54,7 +54,7 @@ klaw-tools render-review --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
 klaw-tools render-review --diff /tmp/old /tmp/kx --out /tmp/diff.md
 ```
 
-For real `law.go.kr` data, use `klaw-build raw --raw <law body dir>`, `--context <parent law dir>` for ordinances, and `--part N/K` for sharded runs.
+For real `law.go.kr` data, use `klaw-build all --raw <law body dir>`, `--context <parent law dir>` for ordinances, and `--part N/K` for sharded runs.
 
 For a full snapshot or a targeted build slice, use `klaw-build`:
 

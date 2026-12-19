@@ -4,13 +4,13 @@ order: 90
 lang: en
 title: Glossary
 summary: Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.
-updated: 2026-12-15
+updated: 2026-12-19
 basis_commit: fd5e02b54125
 sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
-  - rust/klaw-build/src/main.rs
+  - crates/klaw-build/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
 keywords:
@@ -61,7 +61,7 @@ keywords:
 | **Axiom audit (`#audit_axioms`)** | Build-time check that every declaration uses only `propext`, `Classical.choice`, `Quot.sound` | 5, 11 |
 | **`decide` / `native_decide`** | Kernel evaluation (allowed) vs. compiled native execution (banned) | 5 |
 | **Kernel** | Small trusted type-checker inside Lean (`leanchecker --fresh` re-runs it) | 5, 15 |
-| **N-version cross-check** | Comparing two independent implementations (`ksem/` vs. `compiler/`) | 6, 7 |
+| **Cross-verification** | Cross-checking pipeline front-end/checker outputs with independent Lean 4 kernel re-verification (`klaw-emit`, `leanchecker`) | 6, 7 |
 | **`opaque`** | Uninterpreted constant; allowed only in `Core/OpenTexture.lean` | 4, 11 |
 | **Soundness** | Theorem that a fast `Bool` check passing implies the `Prop` spec holds | 7, 10, 11 |
 | **Structural recursion** | Recursion decreasing on input structure so `decide` reduces cleanly | 5 |

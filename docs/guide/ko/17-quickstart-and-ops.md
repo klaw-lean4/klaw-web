@@ -49,7 +49,7 @@ bash scripts/check.sh
 가짜 법령 견본 디렉터리로 파이프라인 전체를 돌려 봅니다.
 
 ```bash
-klaw-build raw --raw tests/samples/sample --out /tmp/kx
+klaw-build all --raw tests/samples/sample --out /tmp/kx
 cd /tmp/kx/lean && lake build
 ```
 
@@ -79,13 +79,13 @@ klaw-tools render-review --diff /tmp/old /tmp/kx --out /tmp/diff.md
 
 ```bash
 # 법률·시행령·시행규칙 단독 실행
-klaw-build raw --raw /path/to/law/body --out /tmp/out --jobs 4
+klaw-build all --raw /path/to/law/body --out /tmp/out --jobs 4
 
 # 자치법규 (상위 법률을 문맥으로 함께 줌)
-klaw-build raw --raw /path/to/ordinance/body --context /path/to/law/body --out /tmp/ord --jobs 4
+klaw-build all --raw /path/to/ordinance/body --context /path/to/law/body --out /tmp/ord --jobs 4
 
 # 큰 코퍼스를 조각으로 나누어 실행 (8조각 중 0번째)
-klaw-build raw --raw /path/to/body --out /tmp/part0 --part 0/8
+klaw-build all --raw /path/to/body --out /tmp/part0 --part 0/8
 
 # 스냅샷 전체 감사(klaw-audit) + 전 원문 유형 빌드
 klaw-build full --snap /path/to/snapshot --out /tmp/full
