@@ -3,7 +3,7 @@ id: glossary
 order: 90
 lang: en
 title: Glossary
-summary: Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.
+summary: Plain-language definitions of legal, logic/math, Lean/verification, and compiler & Klaw pipeline terms used throughout this guide, with chapter cross-references.
 updated: 2026-12-19
 basis_commit: d2866da6823b
 sources:
