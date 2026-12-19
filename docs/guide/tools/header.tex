@@ -1,6 +1,15 @@
-% docs/guide PDF 공통 머리 (scripts/guide_build.py 가 pandoc -H 로 넣는다)
+% docs/guide PDF 공통 머리 (klaw-tools guide-build 가 pandoc -H 로 넣는다)
 % 기본 TeX 배포판(TinyTeX 기본 묶음 수준)에 있는 패키지만 쓴다: fontspec, fancyvrb, xcolor, etoolbox.
-% 글꼴 이름은 빌드 스크립트가 \guide... 매크로로 먼저 정의한다.
+% 글꼴 이름과 장 표지는 빌드 도구가 앞선 머리말에서 \guide... 매크로로 먼저 정의한다.
+% 매크로 누락이나 글꼴에 없는 글자(Missing character)가 침묵 통과하지 않도록 즉시 오류로 승격한다.
+\makeatletter
+\@for\@gmacro:=guidemain,guidebold,guidemono,guidehanmonofont,guidehanscale,guidesym,guidechapprefix,guidechapsuffix,guidehyphenation\do{%
+  \@ifundefined{\@gmacro}{\errmessage{header.tex: missing required macro \expandafter\string\csname\@gmacro\endcsname}}{}%
+}
+\makeatother
+\ifdefined\tracinglostchars
+  \tracinglostchars=3
+\fi
 \setmainfont{\guidemain}[BoldFont={\guidebold}]
 \setsansfont{\guidemain}[BoldFont={\guidebold}]
 \setmonofont{\guidemono}[Scale=0.88]
@@ -8,13 +17,50 @@
 \newfontfamily\guidehanmono{\guidehanmonofont}[Scale=\guidehanscale]
 \newfontfamily\guidesymfont{\guidesym}
 \newfontfamily\guidesymmono{\guidesym}[Scale=0.88]
-% 본문에서 주 글꼴에 없는 기호 (⟨⟩⟦⟧⊢ 등), 코드에서 한글·기호 (codeblock.lua 가 감싼다)
-\DeclareRobustCommand{\gsym}[1]{{\guidesymfont #1}}
-\DeclareRobustCommand{\gmsym}[1]{{\guidesymmono #1}}
-\DeclareRobustCommand{\gmhan}[1]{{\guidehanmono #1}}
+% 본문·제목에서 주 글꼴에 없는 기호(⟨⟩⟦⟧⊢ℕ 등), 코드에서 한글·기호(codeblock.lua 가 감싼다)
+\DeclareRobustCommand{\gsym}[1]{{\XeTeXinterchartokenstate=0\guidesymfont #1}}
+\DeclareRobustCommand{\gmsym}[1]{{\XeTeXinterchartokenstate=0\guidesymmono #1}}
+\DeclareRobustCommand{\gmhan}[1]{{\XeTeXinterchartokenstate=0\guidehanmono #1}}
 \newcommand{\gbs}{\char92\relax}
 \newcommand{\glb}{\char123\relax}
 \newcommand{\grb}{\char125\relax}
+% 제목(Header)·차례·쪽 머리 안의 기호는 PDF 책갈피(\texorpdfstring)에서 빠지지 않도록 원문 문자를 유지하고
+% 모든 기존 XeTeX 문자 클래스(라틴 0, 한글·한자 1~3 등)와의 경계에서 기호 글꼴을 자동 전환한다.
+\DeclareRobustCommand{\gsymstart}{\begingroup\guidesymfont}
+\DeclareRobustCommand{\gsymend}{\endgroup}
+\makeatletter
+\ifdefined\XeTeXinterchartokenstate
+  \XeTeXinterchartokenstate=1
+  \newXeTeXintercharclass\guidesymclass
+  \@tempcnta="0370 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"03FF \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2070 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"209F \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2100 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"23FF \advance\@tempcnta by 1 \repeat
+  \@tempcnta="25A0 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"27FF \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2900 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"2AFF \advance\@tempcnta by 1 \repeat
+  \XeTeXcharclass"00A7=\guidesymclass
+  \XeTeXcharclass"00AC=\guidesymclass
+  \XeTeXcharclass"00B1=\guidesymclass
+  \XeTeXcharclass"00B2=\guidesymclass
+  \XeTeXcharclass"00B3=\guidesymclass
+  \XeTeXcharclass"00B9=\guidesymclass
+  \XeTeXcharclass"00D7=\guidesymclass
+  \XeTeXcharclass"00F7=\guidesymclass
+  \@tempcnta=0
+  \loop
+    \ifnum\@tempcnta<\guidesymclass
+      \XeTeXinterchartoks \@tempcnta \guidesymclass = {\gsymstart}
+      \XeTeXinterchartoks \guidesymclass \@tempcnta = {\gsymend}
+      \advance\@tempcnta by 1
+  \repeat
+  \XeTeXinterchartoks 4095 \guidesymclass = {\gsymstart}
+  \XeTeXinterchartoks \guidesymclass 4095 = {\gsymend}
+\fi
+\AtBeginDocument{%
+  \@ifundefined{pdfstringdefDisableCommands}{}{%
+    \pdfstringdefDisableCommands{\let\gsym\@firstofone\let\gsymstart\@empty\let\gsymend\@empty}%
+  }%
+}
+\makeatother
 \usepackage{fancyvrb}
 \usepackage{xcolor}
 \definecolor{guiderule}{HTML}{8A94A6}
@@ -34,7 +80,7 @@
 \renewcommand\section{\@startsection{section}{1}{\z@}{-3ex \@plus -1ex \@minus -.2ex}{1.4ex \@plus .2ex}{\normalfont\Large\bfseries\sffamily\color{guidehead}}}
 \renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-2.6ex\@plus -1ex \@minus -.2ex}{1ex \@plus .2ex}{\normalfont\large\bfseries\sffamily\color{guidehead}}}
 \renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}{-2ex\@plus -1ex \@minus -.2ex}{.8ex \@plus .2ex}{\normalfont\normalsize\bfseries\sffamily\color{guidehead}}}
-% 쪽 머리: 왜쪽에 장 번호·제목, 오른쪽에 쪽 번호
+% 쪽 머리: 왼쪽에 장 번호·제목, 오른쪽에 쪽 번호
 \def\ps@guide{%
   \def\@oddhead{{\small\sffamily\color{black!60}\rightmark}\hfil{\small\sffamily\thepage}}%
   \def\@oddfoot{}\def\@evenhead{\@oddhead}\def\@evenfoot{}%
@@ -43,6 +89,7 @@
 \makeatother
 \pagestyle{guide}
 \usepackage{etoolbox}
+\AtBeginEnvironment{Verbatim}{\XeTeXinterchartokenstate=0}
 \AtBeginEnvironment{quote}{\small\color{black!72}}
 \setlength{\emergencystretch}{4em}
 \renewcommand{\arraystretch}{1.3}

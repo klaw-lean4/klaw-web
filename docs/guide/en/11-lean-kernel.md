@@ -4,8 +4,8 @@ order: 11
 lang: en
 title: Inside the Lean Kernel
 summary: A file-by-file tour of the hand-written Lean kernel in lean/KLawC/—Core definitions, Theories general theorems, AuditCmd/Audit, and the Yaksa example.
-updated: 2026-12-18
-basis_commit: 6f9ccb1471b4
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean

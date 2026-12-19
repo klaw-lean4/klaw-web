@@ -4,8 +4,8 @@ order: 14
 lang: en
 title: Constitution & National Assembly Pilot
 summary: How the v0.1 pilot (pilot/) formalizes Korean constitutional and National Assembly quorum rules in Lean 4.35, tests against 5 historical impeachment votes, and proves 6 case cards.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - pilot/README.md
   - pilot/KLaw/Kernel/Vote.lean
@@ -25,7 +25,7 @@ keywords:
 
 # Constitution & National Assembly Pilot
 
-`pilot/` is the standalone **v0.1 pilot** built before `ksem/`, manually formalizing Korean Constitution and National Assembly Act voting-quorum rules in Lean 4.35 (`sorry`-free, `native_decide`-free, `cd pilot && lake build`).
+`pilot/` is the standalone **v0.1 pilot** built before the automated `crates/` pipeline, manually formalizing Korean Constitution and National Assembly Act voting-quorum rules in Lean 4.35 (`sorry`-free, `native_decide`-free, `cd pilot && lake build`).
 
 ## Design Principles (`pilot/README.md`)
 

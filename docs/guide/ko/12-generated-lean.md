@@ -4,14 +4,14 @@ order: 12
 lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
-updated: 2026-12-18
-basis_commit: 8925d26d4132
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-emit/src/lib.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-tables/src/ktax.rs
-  - rust/klaw-num/src/kcap.rs
+  - crates/klaw-build/src/main.rs
+  - crates/klaw-emit/src/lib.rs
+  - crates/klaw-norm/src/main.rs
+  - crates/klaw-tables/src/ktax.rs
+  - crates/klaw-num/src/kcap.rs
   - lean/KLawC/AuditCmd.lean
   - tests/samples/sample_checks/README.md
 keywords:
@@ -25,7 +25,7 @@ keywords:
 
 # 생성되는 Lean 코드 읽는 법
 
-`python3 ksem/klawc.py all --raw … --out <출력>`을 실행하면 `<출력>/lean/` 아래에 완전한 Lean 4 프로젝트가 만들어집니다. 이 장은 그 폴더 안에 무엇이 들어 있고, 생성된 정리 이름을 어떻게 읽는지 설명합니다.
+`klaw-build all --raw … --out <출력>`을 실행하면 `<출력>/lean/` 아래에 완전한 Lean 4 프로젝트가 만들어집니다. 이 장은 그 폴더 안에 무엇이 들어 있고, 생성된 정리 이름을 어떻게 읽는지 설명합니다.
 
 ## 1. 생성 프로젝트의 폴더 구조
 
@@ -47,7 +47,7 @@ keywords:
     └── Audit.lean               전체 묶음 감사
 ```
 
-**생성된 파일은 손으로 고치지 않습니다**(`AGENTS.md` 7). 파일 머리에도 `생성됨: 손으로 고치지 말 것.`이라는 주석이 들어 있습니다. 고쳐야 할 부분이 있으면 생성기(`ksem/klawc.py`, `ksem/ksemcheck.py`, `ksem/ktax.py`, `ksem/kcap.py`)를 고칩니다.
+**생성된 파일은 손으로 고치지 않습니다**(`AGENTS.md` 7). 파일 머리에도 `생성됨: 손으로 고치지 말 것.`이라는 주석이 들어 있습니다. 고쳐야 할 부분이 있으면 생성기(`crates/klaw-emit`, `crates/klaw-norm`, `crates/klaw-tables`, `crates/klaw-num`)를 고칩니다.
 
 ## 2. 버킷과 샤드: 왜 묶어 나누는가
 
@@ -77,7 +77,7 @@ theorem L001234_refs_ok_L000001 :
 
 ### 구조 결함(A 등급)
 
-결함마다 반례 정리가 하나씩 생깁니다. `klawc.py`의 `emit`이 결함 종류별로 내보내는 명제는 다음과 같습니다.
+결함마다 반례 정리가 하나씩 생깁니다. `klaw-emit`이 결함 종류별로 내보내는 명제는 다음과 같습니다.
 
 | 결함 종류 | Lean 진술 |
 |---|---|
@@ -109,7 +109,7 @@ theorem L001234_refs_ok_L000001 :
 | `W` | `within` | `Fine.all_within` | 400건 묶음이 모두 과태료 상한 이내 |
 | `Z` | `z{k}` | `Farkas.check_sound` | 선형 제약(기한)이 함께 성립할 수 없음 |
 
-`tests/samples/sample_checks/`는 이 가운데 `F·I·P·R·S·T·V`가 모두 실제로 생성·빌드·감사되는지 확인하기 위해 손으로 쓴 가짜 법령 견본입니다(`scripts/check.sh` 6c단계). `C·K·Q`는 `tests/samples/sample`(6단계), `W·Z`는 `tests/samples/sample_ext`(`test_benchmark.py`)가 냅니다.
+`tests/samples/sample_checks/`는 이 가운데 `F·I·P·R·S·T·V`가 모두 실제로 생성·빌드·감사되는지 확인하기 위해 손으로 쓴 가짜 법령 견본입니다(`scripts/check.sh` 6c단계). `C·K·Q`는 `tests/samples/sample`(6단계), `W·Z`는 `tests/samples/sample_ext`(증분·재현 시험)가 냅니다.
 
 ## 5. `check_symbols.json`: 번호를 원문 문구로 되돌리기
 
@@ -126,7 +126,7 @@ theorem L001234_refs_ok_L000001 :
 
 ## 6. `write_if_changed`와 증분 빌드
 
-`klawc.py`는 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일과 커널 복사본 자리의 stale 파일은 다른 단계(`penalty`·`klaw-num`·`klaw-tables`)가 직속에 쓰는 모듈을 보존하면서 `_prune_stale_lean`이 지우고, 지우지 못하면 침묵하지 않고 멈춥니다 (#769). 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다. 내용이 다를 때는 옆에 고유한 임시 이름으로 쓰고 디스크에 내린(`fsync`) 뒤 기존 파일의 권한을 이어받아 이름을 바꾸며, 이미 있던 임시 파일은 지우지 않습니다. `Dates.lean`·`Periods.lean`·`PenaltyTargets.lean`이 더 이상 필요 없으면 깨진 심볼릭 링크까지 확인해 지웁니다 (#823). `caps`는 `Caps.lean`과 `caps.jsonl`을 함께 바꿉니다. 둘 다 임시 파일로 준비한 뒤 교체하고, 한쪽 쓰기가 실패하면 이미 바꾼 쪽을 옛 내용으로 되돌려 새 Lean과 옛 `caps.jsonl`이 어긋나게 남지 않습니다 (#867).
+`klaw-emit`은 Lean 파일을 쓸 때 `write_if_changed`를 씁니다. 새 내용이 디스크의 기존 파일과 같으면 파일을 덮어쓰지 않고 수정 시각을 그대로 둡니다. 더 이상 필요 없는 옛 버킷·체크 파일과 커널 복사본 자리의 stale 파일은 다른 단계(`penalty`·`klaw-num`·`klaw-tables`)가 직속에 쓰는 모듈을 보존하면서 `_prune_stale_lean`이 지우고, 지우지 못하면 침묵하지 않고 멈춥니다 (#769). 덕분에 몇몇 법령만 고쳐 다시 돌려도 `lake build`는 바뀐 버킷과 샤드만 다시 컴파일합니다. 내용이 다를 때는 옆에 고유한 임시 이름으로 쓰고 디스크에 내린(`fsync`) 뒤 기존 파일의 권한을 이어받아 이름을 바꾸며, 이미 있던 임시 파일은 지우지 않습니다. `Dates.lean`·`Periods.lean`·`PenaltyTargets.lean`이 더 이상 필요 없으면 깨진 심볼릭 링크까지 확인해 지웁니다 (#823). `caps`는 `Caps.lean`과 `caps.jsonl`을 함께 바꿉니다. 둘 다 임시 파일로 준비한 뒤 교체하고, 한쪽 쓰기가 실패하면 이미 바꾼 쪽을 옛 내용으로 되돌려 새 Lean과 옛 `caps.jsonl`이 어긋나게 남지 않습니다 (#867).
 
 ## 정리
 

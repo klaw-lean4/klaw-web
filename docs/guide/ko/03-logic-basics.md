@@ -4,8 +4,8 @@ order: 3
 lang: ko
 title: 논리와 수학의 기초
 summary: 명제와 진리값, 상황(진리값 배정), 충돌의 정의, '모든'과 '어떤', 증인, 구간, 선형 부등식, 그래프 등 klaw를 이해하는 데 필요한 논리·수학 개념을 예와 함께 설명합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Arith.lean
@@ -223,7 +223,7 @@ klaw는 어느 쪽이 맞는지 고르지 않습니다. 대신 해석 목록 `re
 
 이 논증의 핵심은 **부등식들에 0 이상의 수(승수)를 곱해 더했더니 왼쪽의 변수가 모두 사라지고 오른쪽이 음수가 되었다**는 것입니다. 수학에서 이 사실이 언제나 해가 없음을 보장한다는 것을 **Farkas 보조정리**의 한 방향이라고 부르고, 그 승수 목록을 **Farkas 인증서**라고 부릅니다.
 
-이 방식의 장점은 **찾기는 어렵지만 확인은 쉽다**는 점입니다. 승수를 찾는 일은 파이썬이 하고(`ksem/analysis.py`의 Fourier–Motzkin 소거, Bellman–Ford 음의 순환 탐지), Lean 커널은 받은 승수로 곱하고 더해 "변수 계수가 모두 0이고 오른쪽이 음수"인지만 확인합니다(`lean/KLawC/Core/Farkas.lean`의 `check`). 그리고 "이 확인이 통과하면 정말 해가 없다"는 건전성 정리 `check_sound`를 한 번 증명해 두었습니다. 파이썬이 틀린 승수를 내면 Lean이 거부합니다.
+이 방식의 장점은 **찾기는 어렵지만 확인은 쉽다**는 점입니다. 승수를 찾는 일은 앞단 검사기(`crates/klaw-norm`, `crates/klaw-check`의 Fourier–Motzkin 소거, Bellman–Ford 음의 순환 탐지)가 하고, Lean 커널은 받은 승수로 곱하고 더해 "변수 계수가 모두 0이고 오른쪽이 음수"인지만 확인합니다(`lean/KLawC/Core/Farkas.lean`의 `check`). 그리고 "이 확인이 통과하면 정말 해가 없다"는 건전성 정리 `check_sound`를 한 번 증명해 두었습니다. 앞단 검사기가 틀린 승수를 내면 Lean이 거부합니다.
 
 ```lean
 theorem example_deadline_clash :

@@ -4,14 +4,14 @@ order: 7
 lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
-updated: 2026-12-18
-basis_commit: 75e000beaa1b
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-build/src/conv.rs
-  - rust/klaw-tables/src/ktrty.rs
+  - crates/klaw-build/src/main.rs
+  - crates/klaw-build/src/conv.rs
+  - crates/klaw-tables/src/ktrty.rs
   - lean/KLawC/Core/Refs.lean
-  - rust/klaw-resolve/src/lib.rs
+  - crates/klaw-resolve/src/lib.rs
 keywords:
   - structural fault
   - dangling citation
@@ -26,7 +26,7 @@ keywords:
 
 Structural checks inspect only article numbers and citation links—no sentence semantics needed. That makes them klaw's most reliable checks, and most are directly verified by the Lean kernel.
 
-## 1. Structural Fault Kinds (`ksem/klawc.py: check`)
+## 1. Structural Fault Kinds (`crates/klaw-check`)
 
 | Kind | Grade | Meaning |
 |---|---|---|
@@ -65,13 +65,13 @@ In `lean/KLawC/Core/Refs.lean`:
 - `Ref.ok` is the fast path: check `ATree.find?` first, falling back to `Ref.spec` if needed.
 - `Ref.ok_sound` proves `Ref.ok r = true → Ref.spec r = true`.
 
-Generated `Refs/R*.lean` files prove `(mkRefs …).all Ref.ok = true` by `decide +kernel` for all valid citations (1,094,334 in the 29,512-statute corpus) and prove the exact negation for each Grade A fault.
+Generated `Refs/R*.lean` files prove `(mkRefs …).all Ref.ok = true` by `decide +kernel` for all valid citations (`1,094,422 / 1,120,717`, `97.65%` in the 29,512-statute corpus; 2026-12-09 snapshot, 2026-12-12 re-analysis) and prove the exact negation for each Grade A fault.
 
 Unquoted administrative-rule names are resolved only in a narrow form: a corpus title ending in `directive`, `standard`, `notice`, `guideline`, or another recognized admin-rule suffix must match exactly, with only whitespace between the title and article number (an attached possessive `의`, as in `…지침의 제5조`, is stripped before matching, while other postpositions are not accepted). A standalone middle dot (`ㆍ` or `·`) between the title and article number is not part of the title and breaks this adjacency condition. Aliases take precedence, and duplicate corpus titles are left unresolved rather than choosing an arbitrary document.
 
 ## 3. Why Grade A Still Has Premises
 
-A Grade A finding proves that **given the parsed article table and resolved address**, the target is absent. It still assumes: (1) the linker resolved "the same Act" or aliases accurately, (2) the `law.go.kr` XML is accurate, and (3) the citing and cited texts are in force on the reference date. A snapshot holds one version per law, so a promulgated but not-yet-effective amendment replaces the version in force. With `--date`, `check` therefore downgrades a fault from A to M when the citing or cited version's effective date (`시행일자`), or the citing or cited article's `조문시행일자`, is after the reference date. It records `src_effective`, `dst_effective`, `src_art_effective` or `dst_art_effective`, and emits no kernel `_fault_` theorem for it. Year-9999 values such as `99991231` are placeholders and count as unknown (#136). That is why klaw maintains a second, independent linker in `compiler/resolve.py`, cross-checks both via `ksem/merge_report.py`, and audits random agreed samples against raw texts (`AGENTS.md` §8).
+A Grade A finding proves that **given the parsed article table and resolved address**, the target is absent. It still assumes: (1) the linker resolved "the same Act" or aliases accurately, (2) the `law.go.kr` XML is accurate, and (3) the citing and cited texts are in force on the reference date. A snapshot holds one version per law, so a promulgated but not-yet-effective amendment replaces the version in force. With `--date`, `check` therefore downgrades a fault from A to M when the citing or cited version's effective date (`시행일자`), or the citing or cited article's `조문시행일자`, is after the reference date. It records `src_effective`, `dst_effective`, `src_art_effective` or `dst_art_effective`, and emits no kernel `_fault_` theorem for it. Year-9999 values such as `99991231` are placeholders and count as unknown (#136). That is why klaw cross-checked `crates/klaw-resolve` against an independent prototype linker, compares build outputs via `klaw-tools compare-build`, and audits random agreed samples against raw texts (`AGENTS.md` §8).
 
 ## 4. Signals (`delegationUnreceived`, `junyongCycle`, `detc_check`)
 

@@ -4,8 +4,8 @@ order: 1
 lang: en
 title: klaw at a Glance
 summary: What klaw does, why it was built, and a clear line between what it claims and what it does not claim.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - README.md
   - docs/ROADMAP.md
@@ -25,7 +25,7 @@ klaw is **a tool that mechanically reads Korean statutory texts without human ju
 
 ## Why Build This?
 
-South Korea's legal system spans thousands of Acts (법률), plus Presidential Decrees (시행령), Ministerial Rules (시행규칙), Administrative Rules (행정규칙), and local ordinances and rules (조례·규칙). The integrated corpus handled by this project alone covers **29,512** statutes and administrative rules, plus **17,242** local ordinances in a first batch (2026-12-09 snapshot).
+South Korea's legal system spans thousands of Acts (법률), plus Presidential Decrees (시행령), Ministerial Rules (시행규칙), Administrative Rules (행정규칙), and local ordinances and rules (조례·규칙). The integrated corpus handled by this project alone covers **29,512** statutes and administrative rules, plus **162,348** local ordinances across the full corpus (**191,860** normative documents analyzed; 2026-12-09 snapshot, 2026-12-12 re-analysis).
 
 These texts constantly point to one another:
 
@@ -97,16 +97,16 @@ Chapter 6 walks through each of these steps in detail.
 | **Deterministic, zero runtime LLM** | Same input always gives the same output. No LLM ever runs during verification | Results must be reproducible and auditable. LLMs vary across runs and cannot justify their claims formally |
 | **Reject, do not guess** | Unparsed sentences are counted as "formalization failures", never patched by guesswork | Proving things over guessed translations is meaningless; failures are data |
 | **Preserve ambiguity** | All grammatical parses are kept as readings; theorems quantify "for all readings" or "for some reading" | Choosing the "intended" reading belongs to courts and interpreters, not the tool |
-| **Lean kernel checks proofs** | Contradiction and consistency claims are Lean theorems; Python outputs without proofs are candidates only | A bug in Python cannot silently turn a false claim into a proved fact |
+| **Lean kernel checks proofs** | Contradiction and consistency claims are Lean theorems; front-end outputs without proofs are candidates only | A bug in the front-end cannot silently turn a false claim into a proved fact |
 | **Value-neutral facts** | Only statements like "the cited article does not exist" or "in situation W, two norms oppose" | Judgments like "unfair", "loophole", or "legislative intent" are out of scope |
 
-## Snapshot Results (2026-12-09)
+## Snapshot Results (2026-12-09 Snapshot, 2026-12-12 Re-Analysis)
 
 | Corpus | Size | Key Metrics |
 |---|---|---|
-| Integrated statutes & admin rules | 29,512 docs | Text roundtrip 99.997%, valid citations 97.65% (1,094,334 / 1,120,712), sentence/item IR 96.63%, 345,878 Lean declarations audited, zero `sorry` / `native_decide` |
-| Statutes et al. | 5,637 docs | Skeleton 99.86%, citation resolution 97.9%, sentence IR 98.4%. 435 conflict candidates (147 article pairs) narrowed to 27 (15 pairs, all Grade C) after act-restrictor comparison |
-| Local ordinances (batch 1) | 17,242 docs | Sentence IR 96.95%. 2 cross-tier definition differences verified against source text |
+| Integrated statutes & admin rules | 29,512 docs | Text roundtrip 100.000% (206,511 / 206,511), valid citations 97.65% (1,094,422 / 1,120,717), sentence/item IR 96.78% (2,595,333 / 2,681,591), 350,952 Lean declarations audited, zero `sorry` / `native_decide` |
+| Local ordinances (full corpus) | 162,348 docs | Text roundtrip 100.000% (2,467,327 / 2,467,327), valid citations 96.68% (1,621,916 / 1,677,620), sentence/item IR 97.03% (8,261,367 / 8,513,861), 1,346,799 Lean declarations audited (2 cross-tier definition differences verified in the initial 17,242-doc batch 1) |
+| Statutes et al. (2026-12-09 initial baseline) | 5,637 docs | Skeleton 99.86%, citation resolution 97.9%, sentence IR 98.4%. 435 conflict candidates (147 article pairs) narrowed to 27 (15 pairs, all Grade C) after act-restrictor comparison |
 | Constitution & National Assembly pilot | Quorum rules | 5 historical impeachment votes used as unit tests |
 
 One crucial caveat: "0 Grade B (unconditional) contradictions" does **not** mean Korean law has no contradictions. As `docs/RIGOR.md` §12 explains, much of that result reflects coarse granularity—many pairs cannot yet be matched and judged precisely. Chapter 15 explains this openly.

@@ -5,7 +5,7 @@ lang: en
 title: Running It Yourself
 summary: Prerequisites (Rust 1.100.1, Lean 4 v4.35.0), full builds with all-source XML audits, targeted slices, check.sh, sample builds, review cards, and guide maintenance.
 updated: 2026-12-19
-basis_commit: d1bdcaf
+basis_commit: d2866da6823b
 sources:
   - README.md
   - scripts/check.sh
