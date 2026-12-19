@@ -4,18 +4,18 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-18
-basis_commit: 8d57f4d3c6cb
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-emit/src/lib.rs
-  - rust/klaw-tables/src/kdeleg.rs
-  - rust/klaw-build/src/conv.rs
-  - rust/klaw-audit/src/main.rs
-  - rust/ksem-front/src/lib.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-sem/src/main.rs
-  - rust/klaw-build/README.md
+  - crates/klaw-build/src/main.rs
+  - crates/klaw-emit/src/lib.rs
+  - crates/klaw-tables/src/kdeleg.rs
+  - crates/klaw-build/src/conv.rs
+  - crates/klaw-audit/src/main.rs
+  - crates/ksem-front/src/lib.rs
+  - crates/klaw-norm/src/main.rs
+  - crates/klaw-sem/src/main.rs
+  - crates/klaw-build/README.md
 keywords:
   - 파이프라인
   - 단계
@@ -29,44 +29,45 @@ keywords:
 이 장은 klaw의 주 실행 명령 하나가 하는 일을 처음부터 끝까지 따라갑니다.
 
 ```bash
-python3 ksem/klawc.py all --raw <법령 XML 디렉터리> --out <출력 디렉터리>
+klaw-build all --raw <법령 XML 디렉터리> --out <출력 디렉터리>
 cd <출력 디렉터리>/lean && lake build
 ```
 
-첫 줄은 파이썬이 원문을 읽고 검사하고 Lean 코드를 생성하는 단계, 둘째 줄은 Lean이 생성된 정리를 모두 확인하는 단계입니다. 실행하면 화면에 `[1 parse]`, `[2 resolve]` 같은 단계 이름이 차례로 찍힙니다. 이 장은 그 이름 순서대로 설명합니다.
+첫 줄은 Rust 파이프라인(`klaw-build`)이 원문을 읽고 검사하고 Lean 코드를 생성하는 단계, 둘째 줄은 Lean이 생성된 정리를 모두 확인하는 단계입니다. 실행하면 화면에 `[1 parse]`, `[2 resolve]` 같은 단계 이름이 차례로 찍힙니다. 이 장은 그 이름 순서대로 설명합니다.
 
 ## 0. 전체 모양
 
 klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습니다. 컴파일러가 앞단(소스를 읽어 중간 표현으로)과 뒷단(중간 표현을 기계어로)으로 나뉘듯, klaw도 앞단(원문을 읽어 IR로)과 뒷단(IR을 검사해 Lean으로)으로 나뉩니다.
 
 ```text
-                    ┌────────────── ksem/klawc.py ──────────────┐
+                    ┌────────────── klaw-build (crates/*) ──────────────┐
  XML ─[1 parse]─► 조문 나무 ─[2 resolve]─► 연결된 인용 ─[3 check]─► 구조 진단
                      │                                    │
                      │                                    └─[4 emit]─► Lean: Laws/, Refs/
                      │
                      └─[5 sem]─► 문장 IR ─[7 check]─► 규범·수치·정의·기한·법률유보 검사
-                        (ksem/ksem.py)      (ksem/ksemcheck.py)     │
+                       (ksem-front/earley)    (klaw-norm)               │
                                                                     └─[emit]─► Lean: Checks/
                                                                                    │
                                                           lake build ◄─────────────┘
                                                      (커널 검사 + 샤드별 공리 감사)
 ```
 
-| 파일 | 맡은 일 |
+| 크레이트 | 맡은 일 |
 |---|---|
-| `ksem/klawc.py` | 1~4단계: XML 파싱, 인용 연결(링커), 구조 검사, 구조 Lean 생성. 전체 실행을 지휘 |
-| `ksem/kbuild.py` | 모든 스냅샷 원문 유형의 XML 감사, 지원되는 법령·행정규칙·자치법규 전체 빌드, 대상 법령의 위로 닫힌 부분 빌드 |
-| `ksem/ksem.py` | 5단계의 문장 분석: 렉서, 격자 태거, 문법, Earley 파서, 의미 평가 |
-| `ksem/ksemcheck.py` | 5~7단계 지휘: 모든 문장을 IR로, 커버리지 측정, 의미 검사, 검사용 Lean 생성 |
-| `ksem/knp.py` | 명사구 층: 주체·대상 명사구를 형태소 단위로 다시 분석 |
-| `ksem/kfine.py`, `kcap.py`, `ktax.py`, `karith.py` | 과태료 상한, 위임 한도, 누진 구간표, 산술식 |
+| `crates/klaw-build` | `all`·`full`·`slice` 실행 지휘: 단계별 오케스트레이션, 전체 스냅샷 빌드와 대상 법령의 위로 닫힌 부분 빌드 |
+| `crates/klaw-audit`, `crates/klaw-xml` | 모든 스냅샷 원문 유형의 병렬 XML 감사(`source_audit.json`)와 1단계 조·항·호·목 파싱·왕복 검사 |
+| `crates/klaw-resolve`, `crates/klaw-check`, `crates/klaw-emit` | 2~4단계: 인용 연결(링커), 구조 검사·헌재 대조, 구조 Lean(`Laws/`, `Refs/`, `Shards/`) 생성 |
+| `crates/ksem-front`, `crates/ksem-earley`, `crates/klaw-sem` | 5단계 문장 분석(렉서, 격자 태거, 문법, Earley 파서, 의미 평가) 및 준용 전파·문장 캐시 |
+| `crates/klaw-norm` | 5~7단계 의미 검사 지휘: 커버리지 집계, 규범·수치·정의·기한·법률유보 검사 및 `Checks/` Lean 생성 |
+| `crates/klaw-knp` | 명사구 층: 주체·대상 명사구를 Kiwi 형태소 + CYK 문법으로 재분석 |
+| `crates/klaw-num`, `crates/klaw-tables` | 과태료 상한(`kfine`), 위임 한도(`kcap`), 산술식(`karith`), 누진 구간표(`ktax`), 위임 근거(`kdeleg`), 비율 요건(`kquorum`) |
 
 ## 1. [1 parse] 원문 XML을 조문 나무로
 
 **입력**: 법제처 Open API에서 받은 법령 본문 XML(`--raw` 디렉터리의 `body/*.xml`). 자치법규·행정규칙 XML도 같은 단계에서 읽습니다.
 
-**하는 일** (`klawc.py`의 `parse_law_xml`, `articles_from_text`, `parse_annex`):
+**하는 일** (`crates/klaw-xml`의 `parse_law_xml`, `articles_from_text`, `parse_annex`):
 
 - XML을 조 → 항 → 호 → 목 나무로 읽습니다.
 - 조 번호를 자연수로 바꿉니다(제3조의2 → 3002). 호의 가지번호(제1호의2), 조례의 6자리 조문번호, 본문만 있는 조문, 항 없이 호가 달린 조문을 처리합니다.
@@ -74,7 +75,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 - `--date`를 주면 그날 시행 중인 조문만 고릅니다.
 - 원문의 sha256 해시를 기록합니다. 같은 원문인지 나중에 확인하기 위해서입니다.
 
-**왕복 검사**: 읽은 조·항·호·목을 다시 이어 붙였을 때, 공백을 뺀 원문 본문과 같아야 합니다(`klawc.roundtrip`). 이 검사가 실패하면 파서가 원문 일부를 빠뜨렸거나 덧붙였다는 뜻입니다. 결과는 `summary.json`의 `roundtrip_ok` / `roundtrip_checked`에 남고, README의 통합 코퍼스에서는 206,511개 가운데 206,505개(99.997%)가 일치했습니다.
+**왕복 검사**: 읽은 조·항·호·목을 다시 이어 붙였을 때, 공백을 뺀 원문 본문과 같아야 합니다(`klaw-xml` 왕복 검사). 이 검사가 실패하면 파서가 원문 일부를 빠뜨렸거나 덧붙였다는 뜻입니다. 결과는 `summary.json`의 `roundtrip_ok` / `roundtrip_checked`에 남고, README의 법령·행정규칙 통합 코퍼스(29,512건, 2026-12-09 스냅샷 · 2026-12-12 재분석)에서는 206,511개 가운데 206,511개(100.000%)가 일치했습니다.
 
 **출력**: `ast/*.json`(법령마다 조문 나무).
 
@@ -82,7 +83,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 **입력**: 조문 나무.
 
-**하는 일** (`klawc.py`의 `resolve`): 본문 속 "「민법」 제3조", "같은 법 제7조", "이 영 제5조", "제2항제3호", "제1조부터 제3조까지 및 제5조", "별표 1" 같은 인용을 **(법령, 조, 항, 호, 목)** 절대 주소로 바꿉니다.
+**하는 일** (`crates/klaw-resolve`): 본문 속 "「민법」 제3조", "같은 법 제7조", "이 영 제5조", "제2항제3호", "제1조부터 제3조까지 및 제5조", "별표 1" 같은 인용을 **(법령, 조, 항, 호, 목)** 절대 주소로 바꿉니다.
 
 이것은 프로그래밍 언어의 **이름 해석**과 같습니다. 이름(인용)이 나오면 그 이름이 선언된 곳을 찾습니다. 스코프는 바깥에서 안쪽으로 쌓입니다.
 
@@ -108,11 +109,11 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 법령명 뒤에 조 번호가 바로 오는 행정규칙 인용은 `지침`, `기준`, `고시` 등으로 끝나는 말뭉치의 정확한 문서명과 맞을 때만 인식합니다. 이름이 중복되거나 조사가 이름과 조문 사이에 끼면 특정 문서를 고르지 않습니다(7장).
 
-**교차 검증**: 인용 해석은 틀리기 쉬운 부분이라 klaw는 **독립적으로 만든 두 번째 링커**(`compiler/resolve.py`)를 함께 둡니다. 두 구현의 결과를 비교해(`ksem/merge_report.py`), 둘 다 "없는 조문"이라고 하면 신뢰가 높고, 한쪽만 그렇다고 하면 규칙을 고칠 대상입니다. 둘이 일치해도 같은 버그를 공유할 수 있으므로 표본을 뽑아 원문과 대조합니다(`AGENTS.md` 8). 이 방식을 **N-버전 프로그래밍**이라고 부릅니다.
+**교차 검증**: 인용 해석은 틀리기 쉬운 부분이라 klaw는 초기 프로토타입의 독립 두 번째 링커와 주 링커(`crates/klaw-resolve`)를 대조해 규칙을 정제했고, 빌드 간 차이 대조(`klaw-tools compare-build`)와 Lean 4 커널 `Ref.ok` 재검증을 함께 수행합니다. 두 구현이 일치해도 같은 오해를 공유할 수 있으므로 표본을 뽑아 원문과 대조합니다(`AGENTS.md` 8). 이 방식을 **N-버전 교차 검증**이라고 부릅니다.
 
 ## 3. [3 check] 구조 검사, [3b detc] 헌재 대조
 
-**하는 일** (`klawc.py`의 `check`, `tarjan`, `detc_check`):
+**하는 일** (`crates/klaw-check`의 `check`, `tarjan`, `detc_check`):
 
 - 없는 조·항·호·목·별표를 가리키는 인용, 삭제된 조·항을 가리키는 인용 (A 등급)
 - 중복 조문 번호
@@ -127,7 +128,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 ## 4. [4 emit] 구조 Lean 생성, [4b tax], [4c cap]
 
-**하는 일** (`klawc.py`의 `emit`):
+**하는 일** (`crates/klaw-emit`):
 
 - 법령마다 조문 나무를 Lean 값(`Law`, `ATree`, `Art`)으로 내보냅니다(`Laws/B000..B127.lean`, 법령 키 MD5 해시 128버킷; 버킷이 2 MiB를 넘으면 `_{part:02}` 보조 모듈로 분할하고 빈 버킷은 생략).
 - 유효하다고 판정한 인용마다 "이 인용은 유효하다"(`Ref.ok r = true`)를, 구조 결함마다 "이 인용은 대상이 없다"를 `decide`로 증명하는 정리를 만들고 실제 참조하는 `KLawC.Laws` 하위 모듈만 정밀 import합니다(`Refs/R000..R127.lean`, 2 MiB 초과 시 보조 분할).
@@ -136,9 +137,9 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 같은 단계에서 문장층과 별도로 도는 검사 두 가지가 있습니다. `--no-sem`을 주어도 돕니다.
 
-- `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
-- `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
-- `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
+- `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`crates/klaw-tables/src/ktax.rs`, 출력 `brackets.jsonl`, Lean `Brackets/`)
+- `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`crates/klaw-num/src/kcap.rs`, 출력 `caps.jsonl`, Lean `Caps.lean`)
+- `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`crates/klaw-tables/src/kdeleg.rs`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
 
 `klaw-tables`(`[4b tax]`·`[4c equiv]`·`[4d mirror]`)는 입력 경계를 조용히 넘기지 않습니다. 깨진 법령 dict·스키마 위반·`context` 같은 참거짓 칸의 문자열, 인자 값 누락·흡수·중복, 잘못된 `--date`·`--files-list`는 표준오류와 종료 코드 2로 멈추고, 래퍼의 `err`·모르는 키(오타로 보이는 것)·같은 이름 법령은 경고와 `run.input` 통계(`lines`·`laws`·`err`·`dup_name`·`empty`·`unknown_keys`·`code_problems`·`empty_law`)로 남깁니다. `all`·`run` 은 이번 실행의 산출물을 `out` 안 임시 디렉터리에 모아 **모든 단계가 성공한 뒤에만** `out` 으로 옮기므로, 뒤 단계가 실패해도 이전 산출물이 그대로 남습니다. `--no-lean` 재실행은 갱신되지 않은 Lean 모듈 수를 `lean_stale` 로 알리고, 낡은 모듈을 지우지 못하면 종료 코드 2로 멈춥니다(#765, #822).
 
@@ -156,7 +157,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 ## 5. [5 sem] 모든 문장을 IR로
 
-여기부터가 문장층입니다. 조·항·호·목의 **모든 문장**을 공통 중간 표현(IR)으로 바꿉니다. 한 문장이 거치는 길은 이렇습니다(`ksem/ksem.py` 머리말).
+여기부터가 문장층입니다. 조·항·호·목의 **모든 문장**을 공통 중간 표현(IR)으로 바꿉니다. 한 문장이 거치는 길은 이렇습니다(`crates/ksem-front`, `crates/ksem-earley`).
 
 ```text
  clean   조 제목, 항·호 번호, 개정 표시 <개정 …>, [본조신설 …] 지우기
@@ -187,7 +188,7 @@ IR:    { mod: OBL, subj: "시장·군수·구청장", verb: "수리", obj: "신�
          conds: ["⟦R1⟧에 따른 신고를 받은 경우", "이 법에 적합하면"], excs: [] }
 ```
 
-IR의 칸은 `mod`(양상), `subj`(주체), `obj`(대상), `verb`(행위), `conds`(조건), `excs`(예외), `args`(그 밖의 인자), `deleg`(위임 대상)입니다(`ksem.py`의 `ir_from_elems`).
+IR의 칸은 `mod`(양상), `subj`(주체), `obj`(대상), `verb`(행위), `conds`(조건), `excs`(예외), `args`(그 밖의 인자), `deleg`(위임 대상)입니다(`crates/ksem-front`의 `ir_from_elems`).
 
 **읽지 못한 문장**은 버리지 않고 이유와 함께 "형식화 실패"로 기록합니다. 이유는 `unknownPredicate`(술어 규칙표에 없는 문장 끝), `tooLong`(어절 60개 초과), `grammar`(문법상 파스 없음), `semantics`(의미 평가 실패) 등입니다. 모든 문장 단위는 IR이 되거나 형식화 실패로 기록되므로, 기록 없이 빠지는 단위는 없습니다. 이 분모와 분자가 `coverage.json`에 남습니다.
 
@@ -195,14 +196,14 @@ IR의 칸은 `mod`(양상), `subj`(주체), `obj`(대상), `verb`(행위), `cond
 
 ### 5단계를 둘러싼 처리
 
-- **명사구 층** (`ksem/knp.py`): 주체·대상 문자열을 형태소 분석기 Kiwi(0.25.1 고정)로 나누고 작은 명사구 문법으로 다시 분석합니다. "A 및 B의 대표자"처럼 범위가 갈리면 모든 파스를 읽기로 남깁니다. Kiwi가 없으면 건너뛰고 그 사실을 기록합니다.
-- **조응어 풀기** (`ksemcheck.resolve_anaphora`): "이 경우"를 바로 앞 본문 문장의 첫 "…경우" 조건으로, "그 임기"를 앞 문장 주체의 임기로 풉니다. 같은 조·항 안에서만, 풀 수 없으면 그대로 둡니다.
-- **각 호 펼치기** (`ksemcheck.fold_items`): "다음 각 호의 어느 하나에 해당하는 …"이면 각 호를 하나씩 대입한 규범을 덧붙입니다.
-- **[5b junyong] 준용 치환** (`ksemcheck.propagate_junyong`): 준용과 "이 경우 'A'는 'B'로 본다"가 함께 있으면, 준용되는 조문의 규범을 호출하는 조문 자리로 옮기면서 A를 B로 바꿔 검사에 더합니다. 한 단계만 옮기고, 준용 순환 안의 간선은 건너뜁니다.
+- **명사구 층** (`crates/klaw-knp`): 주체·대상 문자열을 형태소 분석기 Kiwi(`libkiwi` `0.25.x`)로 나누고 작은 명사구 문법으로 다시 분석합니다. "A 및 B의 대표자"처럼 범위가 갈리면 모든 파스를 읽기로 남깁니다. Kiwi가 없으면 건너뛰고 그 사실을 기록합니다.
+- **조응어 풀기** (`klaw-norm` `resolve_anaphora`): "이 경우"를 바로 앞 본문 문장의 첫 "…경우" 조건으로, "그 임기"를 앞 문장 주체의 임기로 풉니다. 같은 조·항 안에서만, 풀 수 없으면 그대로 둡니다.
+- **각 호 펼치기** (`klaw-norm` `fold_items`): "다음 각 호의 어느 하나에 해당하는 …"이면 각 호를 하나씩 대입한 규범을 덧붙입니다.
+- **[5b junyong] 준용 치환** (`klaw-sem` `propagate_junyong`): 준용과 "이 경우 'A'는 'B'로 본다"가 함께 있으면, 준용되는 조문의 규범을 호출하는 조문 자리로 옮기면서 A를 B로 바꿔 검사에 더합니다. 한 단계만 옮기고, 준용 순환 안의 간선은 건너뜁니다.
 
 ### 캐시
 
-문장 분석은 시간이 많이 걸립니다. 그래서 법령마다 결과를 `sem/<법령ID>.jsonl`에 쓰고, **원문 sha256과 문법 버전**이 같으면 다시 분석하지 않습니다. 문법 버전은 `ksem.py`와 C 가속 확장 `_ksem_fast.c`의 해시로 정해집니다. 그래서 검사 단계(`ksemcheck.py`)만 고치면 캐시를 그대로 다시 쓰고, 문법(`ksem.py`)을 고치면 모든 문장을 다시 분석합니다. `ksem/semfill.py`는 서버가 자주 재시작되는 환경에서 이 캐시만 시간 예산 안에서 채우는 도구입니다.
+문장 분석은 시간이 많이 걸립니다. 그래서 법령마다 결과를 `sem/<법령ID>.jsonl`(또는 `--cache-dir`)에 쓰고, **원문 sha256과 문법·파서 버전 해시**가 같으면 다시 분석하지 않습니다. 그래서 의미 검사 단계(`crates/klaw-norm`)만 고치면 캐시를 그대로 다시 쓰고, 문장 문법(`crates/ksem-front`, `crates/ksem-earley`)을 고치면 모든 문장을 다시 분석합니다. `crates/klaw-sem`은 대규모 코퍼스에서 이 문장 캐시를 병렬로 채우고 관리합니다.
 
 ## 6. 검사용 레코드와 샤드
 
@@ -262,15 +263,15 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 
 - `--incremental`: 이전 실행의 `state.json`과 비교해 **바뀐 법령**과 **그것을 인용하는 법령**을 알립니다(역참조 색인, `analysis.remembered_set`). 바뀐 것이 없으면 건너뜁니다. 결과는 `incremental.json`에 남습니다.
 - `write_if_changed`: Lean 파일은 내용이 바뀐 것만 다시 씁니다. 그래서 `lake build`는 바뀐 모듈만 다시 빌드합니다.
-- `test_benchmark.py`가 증분 실행 결과가 처음부터 돌린 결과와 같다는 것을 확인합니다.
+- 증분 재현 시험이 증분 실행 결과가 처음부터 돌린 결과와 같다는 것을 확인합니다.
 
 ## 11. 전체 스냅샷과 부분 빌드
 
-`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지 법적 분석은 아닙니다.
+`klaw-build full`은 먼저 `klaw-audit`을 통해 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지 법적 분석은 아닙니다.
 
 규범 분석은 모든 원문 유형에 적용합니다(#258). 법령·행정규칙·자치법규를 먼저 빌드하고, 나머지 여섯 유형은 법령을 문맥으로 놓고 같은 단계(인용 해석 → 문장 문법 → 충돌 검사 → Lean)를 탑니다(`--no-docs`로 생략). 헌재결정례의 위헌 조문 대조(`--no-detc`로 생략)는 따로 합니다.
 
-변환은 `ksem/kdocs.py`가 합니다. 유형마다 읽는 칸이 정해져 있습니다.
+변환은 `crates/klaw-xml/src/kdocs.rs`와 `crates/klaw-build/src/conv.rs`가 맡습니다. 유형마다 읽는 칸이 정해져 있습니다.
 
 | 유형 | 규범으로 읽는 칸 | 비교 상대 |
 |---|---|---|
@@ -287,8 +288,8 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 - 결과는 `<출력>/<유형>/`에 법령과 같은 파일로 나옵니다. 대규모 비법령 문서군은 단일 태스크 지연과 Lean 메모리 폭증을 막기 위해 유형별 상한(`eflaw_history` 10,000건, 장문 코퍼스 `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000건, 그 외 대형 문서군 `max(--ordin-shard-max, 25,000)`, 더 작은 `--ordin-shard-max` 지정 시 그 값 존중)으로 자동 샤딩한 뒤 `summary.json`을 합칩니다.
 
 ```bash
-python3 ksem/kbuild.py full --snap <스냅샷> --out <출력>
-python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호법 시행령" --out <부분 출력> --dry-run
+klaw-build full --snap <스냅샷> --out <출력>
+klaw-build slice --base <출력>/law --target "개인정보 보호법 시행령" --out <부분 출력> --dry-run
 ```
 
 `slice`는 대상을 시작으로 인용하는 상위·같은 위계 문서와 이름상 부모 법령을 따라가며, 헌법도 포함합니다. 묶음 밖에서 인용되는 문서는 문맥으로만 둡니다. `--down`을 주면 대상을 직접 인용하는 문서도 넣습니다. 실행 계획은 `--dry-run`으로 먼저 확인할 수 있습니다.

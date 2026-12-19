@@ -4,10 +4,10 @@ order: 9
 lang: en
 title: Normative Conflict Checks & Resolution
 summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-norm/src/main.rs
+  - crates/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean
@@ -40,7 +40,7 @@ Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
 5. **Act restrictors & numeric windows (`Checks/R*.lean`, `I*.lean`)**: Extra restrictor on prohibition → `Restrict.coexist`; non-included numeric window → concrete value witness checked via `Restrict.inW`.
 6. **Expired provisions (`Periods.lean`)**: a pair that would otherwise be a candidate is left out when either norm comes from a provision whose addendum deadline passed before the basis date (`provisionExpired`, Chapter 7, #214). It is checked last, so the number of pairs with this reason is the number of candidates removed by the mark; both deadlines are kept as `a_expires`, `b_expires`. Quantity, definition and deadline records of such provisions are dropped before grouping (they would otherwise hide a live value) and counted in `coverage.json` → `expired_records`.
 
-In the 29,512-statute corpus (2026-12-09), 2,070 pairs were resolved (`Restrict.coexist` 973, implicit specialis 817, same-article special rule 203, `fit_resolves` 57, proviso 18, etc.) plus 1 consistency certificate.
+In the 29,512-statute corpus (2026-12-09 snapshot, 2026-12-12 re-analysis), 2,071 pairs were closed in total: 2,070 resolved (`Restrict.coexist` 973, implicit specialis 817, same-article special rule 203, `fit_resolves` 57, proviso 18, etc.) plus 1 consistency certificate.
 
 ## 2. Remaining Candidates: Grade B vs. Grade C (`Checks/C*.lean`)
 

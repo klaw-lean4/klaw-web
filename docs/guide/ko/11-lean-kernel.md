@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-18
-basis_commit: 6f9ccb1471b4
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean

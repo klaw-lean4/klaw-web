@@ -4,10 +4,10 @@ order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-norm/src/main.rs
+  - crates/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean
@@ -52,7 +52,7 @@ keywords:
  남은 충돌 후보 ──► B 등급 (모든 상황) 또는 C 등급 (증인 상황)  ──►  Checks/C*
 ```
 
-해소된 쌍은 버리지 않고 근거와 함께 `resolved.jsonl`에 남기며, 해소 근거마다 Lean 정리가 붙습니다. 남은 후보는 `conflicts.jsonl`에 기록됩니다. 이 흐름은 `ksem/ksemcheck.py`의 `check_norm_shard`와 `resolved`, `covers_detail`이 맡습니다.
+해소된 쌍은 버리지 않고 근거와 함께 `resolved.jsonl`에 남기며, 해소 근거마다 Lean 정리가 붙습니다. 남은 후보는 `conflicts.jsonl`에 기록됩니다. 이 흐름은 `crates/klaw-norm`의 `check_norm_shard`와 `resolved`, `covers_detail`이 맡습니다.
 
 ## 2. ① 묶기: 같은 주체, 같은 행위
 
@@ -231,7 +231,7 @@ theorem c0_cover : KLawC.Cover.classifyNorms c0a c0b = .clashSome := by decide
 | 법률 4,506건 | 충돌 후보 435건(조문 쌍 147) → 한정어 비교 후 27건(조문 쌍 15), 모두 C. 한정어 공존 해소 138쌍 (`docs/RIGOR.md` 12절) |
 | 법률 등 5,637건 | `fit_resolves` 46건 해소, `Restrict.coexist` 138쌍 증명 (README) |
 | 법률 4,506건 | 해소 997건 가운데 Lean 정리로 닫힌 비율 62% → 100% (`Specialis` 도입 뒤, `docs/RIGOR.md` 12.5절) |
-| 통합 코퍼스 29,512건 | 해소 2,070건: `Restrict.coexist` 973, 묵시적 특별규정 817, 같은 조 특칙 203, `fit_resolves` 57, 단서 18 등. 무모순 인증서 1개 (README) |
+| 통합 코퍼스 29,512건 | 해소 2,070건 + 무모순 인증서 1개 = 합계 2,071건: `Restrict.coexist` 973, 묵시적 특별규정 817, 같은 조 특칙 203, `fit_resolves` 57, 단서 18 등 (README, 2026-12-09 스냅샷 · 2026-12-12 재분석) |
 
 ## 10. 정의 충돌
 

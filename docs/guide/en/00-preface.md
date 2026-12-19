@@ -4,8 +4,8 @@ order: 0
 lang: en
 title: Before You Read
 summary: Who this guide is for, how to read it, and the notation conventions used throughout.
-updated: 2026-12-17
-basis_commit: c47dca262372
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - README.md
   - docs/guide/README.md
@@ -66,7 +66,7 @@ If you are starting from scratch, read Chapters 1 through 6 in order, then pick 
 
 ## Conventions
 
-- **Code and file paths** appear in monospace, like `ksem/klawc.py`, relative to the repository root.
+- **Code and file paths** appear in monospace, like `crates/klaw-build/src/main.rs`, relative to the repository root.
 - **Lean names** appear in monospace, like `fit_resolves` or `clash`.
 - **Statute names** appear in brackets as in Korean usage (e.g., 「Pharmaceutical Affairs Act」 / 「약사법」), with article citations like Art. 21-2(2) (제21조의2 제2항).
 - **Numbers** come with their source and snapshot date. Unless noted otherwise, figures in this guide come from the **2026-12-09 snapshot** reported in `README.md`, `docs/RIGOR.md`, and `docs/ROADMAP.md`.
@@ -93,4 +93,4 @@ Each chapter header shows:
 - **Basis commit**: the git commit it was checked against.
 - **Sources described**: the repository files covered by that chapter.
 
-If a listed source file changed after the basis commit, `rust/target/release/klaw-tools guide-check` warns that the chapter may be stale.
+If a listed source file changed after the basis commit, `klaw-tools guide-check` warns that the chapter may be stale.

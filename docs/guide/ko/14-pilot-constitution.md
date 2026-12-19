@@ -3,9 +3,9 @@ id: pilot-constitution
 order: 14
 lang: ko
 title: 헌법·국회법 정족수 시범판
-summary: 주 파이프라인(ksem/) 이전에 만든 v0.1 시범판(pilot/)이 대한민국 헌법과 국회법의 의결 정족수를 어떻게 형식화했고, 실제 탄핵 표결 5건과 개헌 우회 시나리오에서 무엇을 증명했는지 설명합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+summary: 자동 파이프라인(crates/) 이전에 만든 v0.1 시범판(pilot/)이 대한민국 헌법과 국회법의 의결 정족수를 어떻게 형식화했고, 실제 탄핵 표결 5건과 개헌 우회 시나리오에서 무엇을 증명했는지 설명합니다.
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - pilot/README.md
   - pilot/KLaw/Kernel/Vote.lean
@@ -25,7 +25,7 @@ keywords:
 
 # 헌법·국회법 정족수 시범판
 
-`pilot/` 디렉터리는 klaw의 출발점이 된 **v0.1 시범판**입니다. `ksem/`처럼 XML을 자동으로 읽지 않고, 대한민국 헌법과 국회법의 의결 정족수 조항을 사람이 직접 Lean 4.35로 형식화한 작은 독립 프로젝트입니다. `sorry`와 `native_decide` 없이 표준 공리만 쓰며 `cd pilot && lake build`로 따로 빌드합니다.
+`pilot/` 디렉터리는 klaw의 출발점이 된 **v0.1 시범판**입니다. 주 파이프라인(`crates/`)처럼 XML을 자동으로 읽지 않고, 대한민국 헌법과 국회법의 의결 정족수 조항을 사람이 직접 Lean 4.35로 형식화한 작은 독립 프로젝트입니다. `sorry`와 `native_decide` 없이 표준 공리만 쓰며 `cd pilot && lake build`로 따로 빌드합니다.
 
 ## 1. 왜 만들었나: 다른 법률 형식화 프로젝트와의 차이
 
@@ -38,7 +38,7 @@ keywords:
 | 해석이 갈리는 문장을 하나만 골라 숨김 | 해석을 `Reading` 매개변수로 남기고 "모든 해석에서" / "어떤 해석에서는"으로 증명 | `Rules.lean` |
 | 사례 없이 통계만 냄 | 여섯 가지 구체적 사례 카드 | `pilot/README.md` |
 
-이 네 가지 대응이 그대로 본 파이프라인(`ksem/` + `lean/KLawC/`)의 설계 원칙이 되었습니다.
+이 네 가지 대응이 그대로 본 파이프라인(`crates/` + `lean/KLawC/`)의 설계 원칙이 되었습니다.
 
 ## 2. 표결의 커널 (`Kernel/Vote.lean`)
 

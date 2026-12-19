@@ -2,6 +2,18 @@ name: guide-pdf
 
 on:
   workflow_dispatch:
+  push:
+    branches: [develop, main]
+    paths:
+      - 'docs/guide/**'
+      - 'scripts/check_guide.py'
+      - '.github/workflows/guide-pdf.yml'
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - 'docs/guide/**'
+      - 'scripts/check_guide.py'
+      - '.github/workflows/guide-pdf.yml'
 
 permissions:
   contents: read
@@ -19,16 +31,38 @@ jobs:
           toolchain: 1.100.1
       - name: Install klaw-tools
         run: RUSTFLAGS="" cargo install --git https://github.com/klaw-lean4/klaw-lean4 --branch main klaw-tools --locked
+      - name: Check guide mechanical invariants
+        run: python3 scripts/check_guide.py
+      - name: Prepare combined multi-repo source root for klaw-tools
+        run: |
+          rm -rf /tmp/guide-workspace /tmp/klaw-siblings
+          git clone --local --no-hardlinks . /tmp/guide-workspace
+          git -C /tmp/guide-workspace checkout --detach "${GITHUB_SHA}"
+          mkdir -p /tmp/klaw-siblings
+          for repo in klaw-lean4 klaw-ingest klaw-parser klaw-verify; do
+            git clone --depth 1 --branch develop "https://github.com/klaw-lean4/${repo}.git" "/tmp/klaw-siblings/${repo}" || \
+              git clone --depth 1 "https://github.com/klaw-lean4/${repo}.git" "/tmp/klaw-siblings/${repo}"
+            rm -rf "/tmp/klaw-siblings/${repo}/.git" "/tmp/klaw-siblings/${repo}/docs/guide"
+            cp -r --update=none "/tmp/klaw-siblings/${repo}/." /tmp/guide-workspace/ 2>/dev/null || \
+              cp -rn "/tmp/klaw-siblings/${repo}/." /tmp/guide-workspace/
+          done
       - name: Check guide format, pairs, and index
-        run: klaw-tools guide-check
+        run: klaw-tools guide-check --root /tmp/guide-workspace
       - name: Install pandoc, XeLaTeX, and CJK fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             pandoc texlive-xetex texlive-latex-recommended texlive-fonts-recommended lmodern             fonts-noto-cjk fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends \
+            pandoc texlive-xetex texlive-latex-recommended texlive-fonts-recommended lmodern \
+            fonts-noto-cjk fonts-dejavu-core
+      - name: Run PDF filter and missing-glyph negative/positive regression tests
+        run: python3 scripts/check_guide.py --test-pdf
       - name: Build Korean and English guide PDFs
-        run: klaw-tools guide-build
+        run: |
+          klaw-tools guide-build --root /tmp/guide-workspace
+          mkdir -p docs/guide/pdf
+          cp -a /tmp/guide-workspace/docs/guide/pdf/. docs/guide/pdf/
       - name: Verify PDF manifest hash
-        run: klaw-tools guide-check --check-pdf
+        run: klaw-tools guide-check --root /tmp/guide-workspace --check-pdf
       - name: Upload PDF artifacts
         uses: actions/upload-artifact@v4
         with:

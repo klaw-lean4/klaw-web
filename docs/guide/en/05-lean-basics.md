@@ -4,8 +4,8 @@ order: 5
 lang: en
 title: Lean and the Proof Checker
 summary: What Lean 4 is, why only its small kernel needs to be trusted, how to read Lean definitions and theorems, decide vs. native_decide, banned tokens, and the #audit_axioms check.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
@@ -16,7 +16,7 @@ sources:
   - scripts/lake_gate.sh
   - tests/test_check_gate.sh
   - tests/test_check_runner.sh
-  - docs/reading/lean.md
+  - docs/RIGOR.md
 keywords:
   - Lean 4
   - kernel

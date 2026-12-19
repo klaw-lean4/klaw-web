@@ -4,15 +4,15 @@ order: 13
 lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
-updated: 2026-12-18
-basis_commit: 75e000beaa1b
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - docs/REVIEW.md
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-tables/src/kdeleg.rs
-  - rust/klaw-audit/src/main.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-tools/src/render_review.rs
+  - crates/klaw-build/src/main.rs
+  - crates/klaw-tables/src/kdeleg.rs
+  - crates/klaw-audit/src/main.rs
+  - crates/klaw-norm/src/main.rs
+  - crates/klaw-tools/src/render_review.rs
 keywords:
   - grades
   - output files
@@ -48,8 +48,8 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, windows, or a passed deadline.
 - `penalty_targets.jsonl`: penal/fine provisions ("whoever violates Art. N") whose same-statute target has no obligation or prohibition in any reading (M); counts incl. held and out-of-scope in `coverage.json` → `penalty_targets`.
 - `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`, `brackets.jsonl`, `caps.jsonl`, `deleg.jsonl` (delegation basis verdicts, #205), `incremental.json`, `check_symbols.json`.
-- `build_stages.json`: per-stage durations and completion state from `klawc.py`, plus memory after each stage (`mem`: main-process RSS and peak RSS, peak worker RSS, cgroup current and peak) and the cgroup limit. It is rewritten after every stage, so if the build is killed for lack of memory, `running` names the stage that was running.
-- `build_status.json`: plan, commands, exit codes, and result for `kbuild.py` full/slice runs.
+- `build_stages.json`: per-stage durations and completion state from `klaw-build`, plus memory after each stage (`mem`: main-process RSS and peak RSS, peak worker RSS, cgroup current and peak) and the cgroup limit. It is rewritten after every stage, so if the build is killed for lack of memory, `running` names the stage that was running.
+- `build_status.json`: plan, commands, exit codes, and result for `klaw-build` full/slice runs.
 - `source_audit.json`: per-source catalog/body/list counts, XML validity and root tags, text volume, missing-body estimate, and normative-analysis scope from a full snapshot build.
 - Annex fine rows in `fines.jsonl` include provenance such as `row`, `row_caps`, `src`, `amb_reason`, and `para_fallback`; these fields expose heuristic matches rather than changing the C grade.
 - `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl`: intermediate caches and shards.
@@ -57,8 +57,8 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 ## 3. Review Cards & Human Review (`klaw-tools render-review`, `docs/REVIEW.md`)
 
 ```bash
-rust/target/release/klaw-tools render-review --build <out> --out <out>/REVIEW_CARDS.md
-rust/target/release/klaw-tools render-review --diff <old> <new> --out diff.md
+klaw-tools render-review --build <out> --out <out>/REVIEW_CARDS.md
+klaw-tools render-review --diff <old> <new> --out diff.md
 ```
 
 The tool collects findings from `faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl` and `farkas_conflicts.jsonl`, including the same files up to three levels down in per-corpus folders (`sem`, `ast`, `lean`, `raw` and `shards` folders are skipped). Rows that are not objects, clashes with a missing opposing side, definition clashes with fewer than two distinct variants, and deadline expressions with no constraints are skipped with a warning instead of becoming cards. The diff counts an item that grew from one row to two rows as a new item.

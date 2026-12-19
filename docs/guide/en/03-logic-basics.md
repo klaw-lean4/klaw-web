@@ -4,8 +4,8 @@ order: 3
 lang: en
 title: Logic and Math Basics
 summary: Propositions, truth values, valuations (situations), the definition of a clash, 'for all' vs 'there exists', witnesses, numeric intervals, linear inequalities, and graphs explained with examples.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Arith.lean

@@ -5,7 +5,7 @@ lang: ko
 title: 직접 실행해 보기
 summary: Rust와 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 검토 카드와 해설서 PDF 갱신을 안내합니다.
 updated: 2026-12-19
-basis_commit: d1bdcaf
+basis_commit: d2866da6823b
 sources:
   - README.md
   - scripts/check.sh

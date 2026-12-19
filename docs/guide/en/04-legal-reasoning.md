@@ -4,8 +4,8 @@ order: 4
 lang: en
 title: Translating Legal Principles into Math
 summary: How klaw translates principles like lex superior, lex specialis, provisos, 'conforms to this Act', act restrictors, statutory reservation, open texture, and non-explosion into Lean theorems—and what remains as an explicit premise.
-updated: 2026-12-16
-basis_commit: 04dfd237a62a
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -15,7 +15,7 @@ sources:
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Core/Arith.lean
-  - rust/klaw-norm/src/main.rs
+  - crates/klaw-norm/src/main.rs
   - docs/RIGOR.md
   - lean/KLawC/Theories/LocalReserve.lean
 keywords:
