@@ -363,6 +363,6 @@ export interface QueueJob {
 
 export interface BuildsStatus {
   builds: BuildJob[];
-  queue: { running: QueueJob[]; waiting: QueueJob[] };
+  queue: { available: boolean; running: QueueJob[]; waiting: QueueJob[] };
   updated_at: number;
 }

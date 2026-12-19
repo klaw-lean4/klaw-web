@@ -56,7 +56,13 @@ function BuildCard({ build }: { build: BuildJob }) {
         </div>
         <span className="text-[11px] font-mono text-muted-foreground tabular-nums">
           시작 {fmtClock(build.started_at)} · 경과 {fmtDuration(build.elapsed_sec)}
-          {build.eta_sec != null && <> · 예상 완료 {fmtClock((build.started_at ?? 0) + build.elapsed_sec + build.eta_sec)} (남은 {fmtDuration(build.eta_sec)})</>}
+          {build.eta_sec != null && (
+            <>
+              {build.started_at != null
+                ? <> · 예상 완료 {fmtClock(build.started_at + build.elapsed_sec + build.eta_sec)} (남은 {fmtDuration(build.eta_sec)})</>
+                : <> · 남은 {fmtDuration(build.eta_sec)}</>}
+            </>
+          )}
         </span>
       </div>
 
@@ -69,7 +75,13 @@ function BuildCard({ build }: { build: BuildJob }) {
           />
         </div>
         <div className="flex justify-between text-[11px] font-mono text-muted-foreground tabular-nums">
-          <span>{pct == null ? "진행률 미상 (단계 기록 없음)" : `${pct.toFixed(1)}%`}</span>
+          <span>
+            {pct == null
+              ? build.stages.length === 0
+                ? "진행률 미상 (단계 기록 없음)"
+                : "진행률 미상 (예상 시간 없음)"
+              : `${pct.toFixed(1)}%`}
+          </span>
           <span>단계 {doneCount}/{build.stages.length} 완료</span>
         </div>
       </div>
@@ -161,9 +173,10 @@ export function BuildProgressView() {
         )}
       </div>
 
-      {error && !data && (
+      {error && (
         <div className="rounded-2xl border border-destructive/40 bg-destructive/10 p-5 text-sm">
           {error}
+          {data && <> 마지막으로 받은 상태를 그대로 표시하고 있습니다 (갱신 {fmtClock(data.updated_at)}).</>}
         </div>
       )}
       {!data && !error && (
@@ -177,6 +190,12 @@ export function BuildProgressView() {
         </div>
       )}
       {data?.builds.map((b) => <BuildCard key={b.name} build={b} />)}
+
+      {data && data.queue.available === false && (
+        <div className="rounded-2xl border border-border bg-card p-5 text-xs text-muted-foreground">
+          자원 큐 상태를 불러오지 못했습니다 (큐 상태 명령이 없거나 응답하지 않음).
+        </div>
+      )}
 
       {data && (data.queue.running.length > 0 || data.queue.waiting.length > 0) && (
         <div className="rounded-2xl border border-border bg-card p-5 space-y-2 text-xs">
