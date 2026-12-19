@@ -41,7 +41,7 @@ Raw `law.go.kr` data and snapshots are large and change frequently, and API keys
 
 No. Grade **A** is a structural fault the kernel checks over the extracted article table (extraction itself is outside the kernel); Grade **B** is an unconditional clash across all situations; Grade **C** is a witness clash assuming independent atoms (or stem-matched numeric candidate) for human review; Grade **M** is an unproved mechanical signal kept in reports only (`AGENTS.md` §9).
 
-## Q6. Why maintain two separate linkers/front-ends (`ksem/` and `compiler/`)?
+## Q6. How was the pipeline migrated from the retired Python implementation (`ksem/` and `compiler/`) to pure Rust?
 
 Citation linking is a common source of subtle bugs. The current pure-Rust pipeline (`klaw-resolve` / `klaw-check`) was migrated after cross-checking against the retired Python reference implementation, and results are still spot-checked against source text.
 
