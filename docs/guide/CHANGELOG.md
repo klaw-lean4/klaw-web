@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-19
+
+- [직접 실행해 보기·용어집·자주 묻는 질문(한·영) / quickstart-and-ops, glossary, faq] 표 열 깨짐·FAQ 제목 계층을 고치고 퇴역 파이썬 명령·경로를 현행 Rust 파이프라인(`klaw-build all/full/slice`, `klaw-knp`, `crates/` 소스 경로)으로 정합화했으며, 색인(`index.json`)과 차례 갱신일을 머리말과 맞췄습니다. (#9)
+- [quickstart-and-ops, glossary, faq] Fixed table-column breakage and FAQ heading levels, replaced retired Python commands/paths with the current Rust pipeline (`klaw-build all/full/slice`, `klaw-knp`, `crates/` source paths), and regenerated the index (`index.json`) and contents dates from front matter. (#9)
+
 ## 2026-12-18
 
 - [수치 검사(한·영) / numeric-checks] `klaw-num` #897 수정(숫자 없는 분모 비율·`cap_gap`·호별 한도 `이하`/`이상~이하`/`미만`/단독 하한과 단서 `proviso`·두 주어 문장의 마지막 절 주어·과태료 `미만`/`초과하지 아니하는`/`넘지 아니하는` 상한·조 범위 끝 항·두 낱말 피연산자·숫자 먼저 최대/최소·별표 `kind`/`code` 검사·삭제 항 호 중복 제외·`fine_text` 검사·빈 조문 `caps` 오류·`id` 없는 법령 dict·비정규 `to_f64`·지수 앞자리 0·`call` 스트리밍·`level_of` 경계·여러 줄 `row_text`·한 글자 기준명 경계)을 코드와 대조해 반영했습니다. (#897)
