@@ -82,7 +82,7 @@ keywords:
 | **일반 정리** | general theorem | 사례마다 계산하지 않고, 성질을 한 번 증명해 두고 적용만 하는 정리 | 4장, 5장, 11장 |
 | **커널** | kernel | 증명의 모든 단계를 마지막으로 확인하는 Lean의 작고 단순한 핵심 | 5장 |
 | **커버리지** | coverage | 전체 문장·인용 가운데 도구가 읽거나 해석하는 데 성공한 비율 | 8장, 13장 |
-| **N-버전 교차 검증** | N-version cross-check | 독립된 두 구현(`ksem/`과 `compiler/`)을 같은 입력에 돌려 차이를 보는 검증 | 6장, 7장 |
+| **교차 검증** | cross-verification | 파이프라인 앞단·검사기 산출물과 독립 Lean 4 커널 재검증(`klaw-emit`, `leanchecker`)을 대조하는 검증 | 6장, 7장 |
 | **decide** | kernel decision tactic | 참·거짓을 계산할 수 있는 진술을 커널이 직접 계산해 증명하는 방법 | 5장 |
 | **leanchecker** | `leanchecker --fresh` | 빌드된 `.olean`을 커널에 처음부터 다시 넣어 확인하는 CI 검사기 | 5장, 15장 |
 | **opaque** | uninterpreted constant | 커널이 내부 정의를 펼치지 않는 상수. `Core/OpenTexture.lean`에서만 허용 | 4장, 11장 |
@@ -97,7 +97,7 @@ keywords:
 | **도달 정의** | reaching definitions | 어떤 정의가 본문의 어느 사용 지점까지 닿는지 추적하는 분석 | 8장, 18장 |
 | **렉서** | lexer | 글자 열을 의미 있는 토큰(인용, 조사, 술어 등)으로 나누는 단계 | 8장 |
 | **링커** | linker (`resolve`) | 인용 문구("같은 법 제7조" 등)를 실제 조문 주소로 연결하는 단계 | 6장, 7장 |
-| **명사구 층** | noun-phrase layer (`knp.py`) | Kiwi 형태소 + CYK 문법으로 주체·대상 명사구 구조를 분석하는 층 | 8장 |
+| **명사구 층** | noun-phrase layer (`klaw-knp`) | Kiwi 형태소 + CYK 문법으로 주체·대상 명사구 구조를 분석하는 층 | 8장 |
 | **문맥 자유 문법** | CFG | "왼쪽 기호는 오른쪽 기호 열로 바꿀 수 있다"는 규칙 모음 | 8장 |
 | **버킷 / 샤드** | bucket / shard | 수만 개의 법령·체크를 24·12·400개 단위로 묶어 빌드 부담을 줄이는 파일 단위 | 12장 |
 | **세분도** | granularity | 규범의 주체·행위·대상·조건·기간·금액이 구조로 잡힌 정밀한 정도 | 8장, 15장 |
@@ -107,9 +107,9 @@ keywords:
 | **읽기 절단** | `readings_truncated` | 비용 최소 해석이 K=12개를 넘어 일부를 버렸다는 표지 | 8장, 15장 |
 | **조응어** | anaphora | "이 경우", "그 임기"처럼 앞 문장을 가리키는 말 | 8장 |
 | **증분 실행** | `--incremental` | 이전 실행과 비교해 바뀐 법령과 그에 기대는 법령만 다시 검사 | 6장, 18장 |
-| **전체 빌드** | `ksem/kbuild.py full` | 모든 원문 유형의 XML을 감사하고 지원되는 법령을 규범 분석; 그 밖의 유형은 구조·가용성 집계 | 6장, 17장 |
-| **부분 슬라이스** | `ksem/kbuild.py slice` | 대상과 인용으로 연결된 같은·상위 위계 문서를 닫힌 묶음으로 검사 | 6장, 17장 |
-| **충실도** | fidelity | IR이 원문과 같은 뜻인지 대조해 잰 값 (`fidelity.py`, `pilot/Fidelity.lean`) | 8장, 14장, 15장 |
+| **전체 빌드** | `klaw-build full` | 모든 원문 유형의 XML을 감사(`klaw-audit`)하고 전 원문 유형에 규범 분석을 수행 | 6장, 17장 |
+| **부분 슬라이스** | `klaw-build slice` | 대상과 인용으로 연결된 같은·상위 위계 문서 및 헌법을 닫힌 묶음으로 검사 | 6장, 17장 |
+| **충실도** | fidelity | IR이 원문과 같은 뜻인지 대조해 잰 값 (`pilot/Fidelity.lean`) | 8장, 14장, 15장 |
 | **형식화 실패** | formalization failure | 문법이 읽지 못한 문장을 추측으로 채우지 않고 따로 센 것 | 1장, 8장 |
 | **합성 속성 (SDD)** | S-attributed SDD | 자식 노드의 뜻만으로 부모 노드의 뜻을 계산하는 의미 규칙 | 8장 |
 | **IR** | intermediate representation | 원문과 Lean 사이에서 규범·수치·산술을 담는 공통 중간 표현 | 6장, 8장 |

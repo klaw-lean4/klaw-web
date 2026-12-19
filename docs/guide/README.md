@@ -6,7 +6,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 
 ## 읽는 법 / How to read
 
-- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `rust/target/release/klaw-tools guide-build`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상).
+- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `klaw-tools guide-build`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상).
 - **GitHub에서 읽기 / Read on GitHub**: 아래 차례의 링크를 누릅니다. / Follow the links in the table below.
 - 처음이라면 1~6장을 순서대로 읽고, 나머지는 궁금한 장만 골라 읽어도 됩니다. 모르는 낱말은 [용어집](ko/90-glossary.md)에 있습니다.
 - New readers: chapters 1–6 in order, then pick what interests you. Unknown terms are in the [glossary](en/90-glossary.md).
@@ -55,10 +55,10 @@ This directory holds **human-oriented documentation for readers with no backgrou
 문서는 코드와 함께 바뀌어야 합니다. 절차는 [MAINTAINING.md](MAINTAINING.md)에 있고, 요점은 다음과 같습니다.
 
 ```bash
-rust/target/release/klaw-tools guide-check --affected   # 내 변경 때문에 다시 봐야 할 장
-rust/target/release/klaw-tools guide-check --write      # 머리말에서 index.json·차례 다시 만들기
-rust/target/release/klaw-tools guide-check --strict     # 형식·색인·신선도 검사
-rust/target/release/klaw-tools guide-build              # 로컬에서 PDF 직접 만들기 (선택, CI가 자동 빌드)
+klaw-tools guide-check --affected   # 내 변경 때문에 다시 봐야 할 장
+klaw-tools guide-check --write      # 머리말에서 index.json·차례 다시 만들기
+klaw-tools guide-check --strict     # 형식·색인·신선도 검사
+klaw-tools guide-build              # 로컬에서 PDF 직접 만들기 (선택, CI가 자동 빌드)
 ```
 
 In short: when you change a source file listed in a chapter's front matter, update that chapter (both languages), bump `updated` and `basis_commit`, add a line to `CHANGELOG.md`, then regenerate the index and PDFs.

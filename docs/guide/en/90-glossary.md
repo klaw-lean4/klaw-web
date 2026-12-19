@@ -78,7 +78,7 @@ keywords:
 | **Granularity** | How finely norm slots (subject, act, object, condition, time, amount) are structured | 8, 15 |
 | **IR** | Intermediate representation between raw text and Lean | 6, 8 |
 | **Reading / `readings_truncated`** | Distinct minimal-cost parse; truncated when > `K=12` equal-cost IRs | 8, 15 |
-| **Roundtrip** | Text roundtrip (`klawc.roundtrip`) and IR roundtrip (`roundtrip.py`) | 6, 8, 15 |
-| **Full snapshot build** | `ksem/kbuild.py full` | Audits XML for all source types and applies normative analysis only to supported legal sources | 6, 17 |
-| **Targeted slice** | `ksem/kbuild.py slice` | Builds a target with its cited same-or-higher-tier documents and parent statutes | 6, 17 |
+| **Roundtrip** | Text roundtrip (`klaw-xml`) and IR roundtrip (`klaw-norm`) | 6, 8, 15 |
+| **Full snapshot build** | `klaw-build full`: audits XML for all source types (`klaw-audit`) and runs normative analysis across every source category | 6, 17 |
+| **Targeted slice** | `klaw-build slice`: builds a target with its cited same-or-higher-tier documents, parent statutes, and the Constitution | 6, 17 |
 | **SPPF** | Shared Packed Parse Forest storing all Earley parses compactly | 8 |
