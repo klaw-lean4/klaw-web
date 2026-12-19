@@ -12,6 +12,7 @@ import {
 } from "../data/snapshot";
 import type {
   ArticleItem,
+  BuildsStatus,
   CaseDetail,
   CaseListResponse,
   FindingDetail,
@@ -164,6 +165,11 @@ export async function getFindingDetail(id: string | number): Promise<FindingDeta
     };
   }
   throw new Error("상세 정보를 찾을 수 없습니다.");
+}
+
+/** 빌드 상세는 운영 프록시가 제공한다. 실패 시 null을 반환해 화면이 명시적으로 표시한다. */
+export async function getBuildsStatus(): Promise<BuildsStatus | null> {
+  return fetchJson<BuildsStatus>("/v1/ops/builds");
 }
 
 export async function getPipelineStatus(): Promise<PipelineStatus> {
