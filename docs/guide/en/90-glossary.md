@@ -79,6 +79,6 @@ keywords:
 | **IR** | Intermediate representation between raw text and Lean | 6, 8 |
 | **Reading / `readings_truncated`** | Distinct minimal-cost parse; truncated when > `K=12` equal-cost IRs | 8, 15 |
 | **Roundtrip** | Text roundtrip (`klawc.roundtrip`) and IR roundtrip (`roundtrip.py`) | 6, 8, 15 |
-| **Full snapshot build** | `ksem/kbuild.py full` | Audits XML for all source types and applies normative analysis only to supported legal sources | 6, 17 |
-| **Targeted slice** | `ksem/kbuild.py slice` | Builds a target with its cited same-or-higher-tier documents and parent statutes | 6, 17 |
+| **Full snapshot build** | Audits XML for all source types and applies normative analysis only to supported legal sources (`klaw-build full`) | 6, 17 |
+| **Targeted slice** | Builds a target with its cited same-or-higher-tier documents and parent statutes (`klaw-build slice`) | 6, 17 |
 | **SPPF** | Shared Packed Parse Forest storing all Earley parses compactly | 8 |
