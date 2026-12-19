@@ -25,7 +25,7 @@
 \newcommand{\glb}{\char123\relax}
 \newcommand{\grb}{\char125\relax}
 % 제목(Header)·차례·쪽 머리 안의 기호는 PDF 책갈피(\texorpdfstring)에서 빠지지 않도록 원문 문자를 유지하고
-% 모든 기존 XeTeX 문자 클래스(라틴 0, 한글·한자 1~3 등)와의 경계에서 기호 글꼴을 자동 전환한다.
+% codeblock.lua 의 is_sym(SYM_SINGLE + SYM_RANGES)과 1:1 동일한 코드포인트 집합에 대해 기호 글꼴을 자동 전환한다.
 \DeclareRobustCommand{\gsymstart}{\begingroup\guidesymfont}
 \DeclareRobustCommand{\gsymend}{\endgroup}
 \makeatletter
@@ -33,8 +33,12 @@
   \XeTeXinterchartokenstate=1
   \newXeTeXintercharclass\guidesymclass
   \@tempcnta="0370 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"03FF \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2010 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"2015 \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2020 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"2027 \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2030 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"205E \advance\@tempcnta by 1 \repeat
   \@tempcnta="2070 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"209F \advance\@tempcnta by 1 \repeat
-  \@tempcnta="2100 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"23FF \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2100 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"214F \advance\@tempcnta by 1 \repeat
+  \@tempcnta="2190 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"23FF \advance\@tempcnta by 1 \repeat
   \@tempcnta="25A0 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"27FF \advance\@tempcnta by 1 \repeat
   \@tempcnta="2900 \loop \XeTeXcharclass\@tempcnta=\guidesymclass \ifnum\@tempcnta<"2AFF \advance\@tempcnta by 1 \repeat
   \XeTeXcharclass"00A7=\guidesymclass
@@ -42,6 +46,7 @@
   \XeTeXcharclass"00B1=\guidesymclass
   \XeTeXcharclass"00B2=\guidesymclass
   \XeTeXcharclass"00B3=\guidesymclass
+  \XeTeXcharclass"00B7=\guidesymclass
   \XeTeXcharclass"00B9=\guidesymclass
   \XeTeXcharclass"00D7=\guidesymclass
   \XeTeXcharclass"00F7=\guidesymclass
@@ -70,19 +75,21 @@
 \makeatletter
 \def\@makechapterhead#1{%
   \vspace*{6\p@}{\parindent\z@\raggedright\normalfont\sffamily
-  \ifnum\c@secnumdepth>\m@ne{\large\bfseries\color{guidehead}\guidechapprefix\thechapter\guidechapsuffix}\par\nobreak\vskip 6\p@\fi
-  \interlinepenalty\@M{\LARGE\bfseries\color{guidehead}#1}\par\nobreak
-  {\color{guiderule}\rule{\textwidth}{0.6pt}}\par\nobreak\vskip 18\p@}}
+    \ifnum \c@secnumdepth >\m@ne
+      {\normalsize\bfseries\color{guiderule}\guidechapprefix\thechapter\guidechapsuffix}\par\nobreak\vskip 3\p@
+    \fi
+    {\LARGE\bfseries\color{guidehead}#1\par\nobreak}%
+    \vskip 4\p@{\color{guiderule}\hrule height 0.7pt}\vskip 16\p@}}
 \def\@makeschapterhead#1{%
   \vspace*{6\p@}{\parindent\z@\raggedright\normalfont\sffamily
-  \interlinepenalty\@M{\LARGE\bfseries\color{guidehead}#1}\par\nobreak
-  {\color{guiderule}\rule{\textwidth}{0.6pt}}\par\nobreak\vskip 18\p@}}
-\renewcommand\section{\@startsection{section}{1}{\z@}{-3ex \@plus -1ex \@minus -.2ex}{1.4ex \@plus .2ex}{\normalfont\Large\bfseries\sffamily\color{guidehead}}}
-\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-2.6ex\@plus -1ex \@minus -.2ex}{1ex \@plus .2ex}{\normalfont\large\bfseries\sffamily\color{guidehead}}}
-\renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}{-2ex\@plus -1ex \@minus -.2ex}{.8ex \@plus .2ex}{\normalfont\normalsize\bfseries\sffamily\color{guidehead}}}
-% 쪽 머리: 왼쪽에 장 번호·제목, 오른쪽에 쪽 번호
+    {\LARGE\bfseries\color{guidehead}#1\par\nobreak}%
+    \vskip 4\p@{\color{guiderule}\hrule height 0.7pt}\vskip 16\p@}}
+\renewcommand\section{\@startsection{section}{1}{\z@}{-3.2ex \@plus -0.8ex \@minus -.2ex}{1.4ex \@plus .2ex}{\normalfont\sffamily\Large\bfseries\color{guidehead}}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}{-2.6ex \@plus -0.6ex \@minus -.2ex}{1.0ex \@plus .2ex}{\normalfont\sffamily\large\bfseries\color{guidehead}}}
+\renewcommand\subsubsection{\@startsection{subsubsection}{3}{\z@}{-2.0ex \@plus -0.4ex \@minus -.2ex}{0.7ex \@plus .1ex}{\normalfont\sffamily\normalsize\bfseries}}
+% 쪽 머리·꼬리 (fancyhdr 없이 기본 ps@ 형식으로 정의한다)
 \def\ps@guide{%
-  \def\@oddhead{{\small\sffamily\color{black!60}\rightmark}\hfil{\small\sffamily\thepage}}%
+  \def\@oddhead{\small\sffamily\color{guiderule}\rightmark\hfill\thepage}%
   \def\@oddfoot{}\def\@evenhead{\@oddhead}\def\@evenfoot{}%
   \def\chaptermark##1{\markright{\ifnum\c@secnumdepth>\m@ne\guidechapprefix\thechapter\guidechapsuffix\quad\fi ##1}}%
   \def\sectionmark##1{}}

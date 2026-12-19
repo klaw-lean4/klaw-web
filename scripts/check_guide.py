@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""Mechanical verifier and index/status generator for docs/guide (#12).
+"""Mechanical verifier, index/status generator, and positive/negative self-test suite for docs/guide (#12).
 
 Enforces:
-1. Chapter pair & YAML frontmatter validity (ko/en 1:1 pairs, identical normalized sources,
-   valid ISO updated date, 7..40-char hex basis_commit, ancestor check in klaw-web git history).
-2. Byte-exact sync of docs/guide/index.json, docs/guide/README.md main TOC
-   (compatible with `klaw-tools guide-check`), and per-language update/scope status table,
-   plus explicit English concise-edition disclosure in docs/guide/README.md.
+1. Chapter pair & line-based YAML frontmatter validity matching `klaw-tools` (ko/en 1:1 pairs,
+   non-vacuous chapter count >= 21, required `glossary` pair >= 73 terms across 4 sections,
+   strict `YYYY-MM-DD` ISO date, 7..40-char hex `basis_commit`, ancestor check in git history,
+   and literal parseability of the frontmatter example in `docs/guide/MAINTAINING.md`).
+2. Byte-exact sync of `docs/guide/index.json`, `docs/guide/README.md` main TOC
+   (compatible with `klaw-tools guide-check`), and per-language measured section-count status table,
+   plus explicit English concise-edition disclosure in `docs/guide/README.md`.
 3. Heading hierarchy & uniqueness: starts with `# <title>`, >= 1 `##` heading per chapter,
    no skipped heading levels, and zero duplicate heading slugs per chapter.
-4. Markdown table column-count integrity across README.md, MAINTAINING.md, and all chapters.
-5. Glossary table row parity between ko/90-glossary.md and en/90-glossary.md.
-6. Zero retired Python / legacy `rust/<crate>` paths across active guide files & tools (INV-09).
-7. PDF filter & header invariants (unified `is_sym`, `\\tracinglostchars=3`, required macro guard),
-   plus optional `--test-pdf` positive/negative pandoc + XeLaTeX regression tests (INV-03).
+4. Markdown table column-count integrity across `README.md`, `MAINTAINING.md`, and all chapters.
+5. Glossary table row parity between `ko/90-glossary.md` and `en/90-glossary.md`.
+6. Zero retired Python / legacy `rust/<crate>` paths across active guide chapters, tools, and
+   `docs/guide/index.json` (except the two explicitly recorded `UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS`
+   locked for byte compatibility with `klaw-lean4` `crates/klaw-tools/src/guide_check.rs`, INV-09).
+7. Exact 1:1 code-point interval parity between `docs/guide/tools/codeblock.lua` (`SYM_SINGLE` +
+   `SYM_RANGES`) and `docs/guide/tools/header.tex` (`\\XeTeXcharclass`), pinned 40-hex commit SHAs
+   without moving branches or silent fallbacks in `.github/workflows/guide-pdf.yml` (INV-08),
+   built-in fixture-based positive/negative Markdown self-tests (INV-03/INV-10), and optional
+   `--test-pdf` positive/negative pandoc + XeLaTeX regression tests.
 """
 
 from __future__ import annotations
@@ -21,7 +28,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import os
 import pathlib
 import re
 import shutil
@@ -31,15 +37,30 @@ import tempfile
 from typing import Any
 
 LANGS = ("ko", "en")
+MIN_CHAPTER_PAIRS = 21
+MIN_GLOSSARY_SECTIONS = 4
+MIN_GLOSSARY_TERMS = 73
+
 TOC_START = "<!-- guide-toc:start -->"
 TOC_END = "<!-- guide-toc:end -->"
 STATUS_START = "<!-- guide-lang-status:start -->"
 STATUS_END = "<!-- guide-lang-status:end -->"
 
 CHAPTER_FILE_RE = re.compile(r"^(\d{2})-([a-z0-9-]+)\.md$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+FM_ITEM_RE = re.compile(r"^\s+-\s+(.*)$")
+FM_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
 FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+
+# Exact cross-repo byte-compatibility exclusion for `klaw-lean4` (`crates/klaw-tools/src/guide_check.rs::build_index`).
+# Any retired path outside these two exact JSON field paths in `docs/guide/index.json` is rejected.
+UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS: dict[str, str] = {
+    "how_to_use[2]": "그다음 rust/target/release/klaw-tools guide-check --write 를 돌린다. PDF 는 CI(guide-pdf)가 산출물로 만든다.",
+    "pdf_build_cmd": "rust/target/release/klaw-tools guide-build",
+}
 
 RETIRED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("retired ksem/ path", re.compile(r"\bksem/[A-Za-z0-9_./*-]+")),
@@ -53,27 +74,43 @@ RETIRED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 OUTDATED_CORPUS_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("stale 29,508 integrated-corpus count", re.compile(r"\b29,508\b")),
     ("stale 206,505 roundtrip numerator", re.compile(r"\b206,505\b")),
     ("stale 99.997% roundtrip rate", re.compile(r"\b99\.997%")),
     ("stale 1,094,334 valid-citation count", re.compile(r"\b1,094,334\b")),
     ("stale 1,120,712 citation denominator", re.compile(r"\b1,120,712\b")),
     ("stale 345,878 audited-declaration count", re.compile(r"\b345,878\b")),
     ("stale 96.63% IR rate", re.compile(r"\b96\.63%")),
+    ("stale 96.75% IR rate", re.compile(r"\b96\.75%")),
+    ("stale 2,068 closed-pair count", re.compile(r"\b2,068\b")),
     ("stale 2,595,472 IR numerator", re.compile(r"\b2,595,472\b")),
     ("stale 2,686,015 IR denominator", re.compile(r"\b2,686,015\b")),
     ("stale 3.37% unparsed rate", re.compile(r"\b3\.37%")),
 ]
 
 
-def parse_frontmatter(path: pathlib.Path, rel: str, errors: list[str]) -> tuple[dict[str, Any], str, int]:
-    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+def unquote_scalar(raw: str) -> str:
+    v = raw.strip()
+    if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+        return v[1:-1]
+    return v
+
+
+def is_fm_delim(line: str) -> bool:
+    return line.rstrip(" \t\r") == "---"
+
+
+def parse_frontmatter_text(text: str, rel: str, errors: list[str]) -> tuple[dict[str, Any], str, int]:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    text = text.replace("\r\n", "\n")
     lines = text.split("\n")
-    if not lines or lines[0].strip() != "---":
+    if not lines or not is_fm_delim(lines[0]):
         errors.append(f"{rel}: missing opening YAML frontmatter '---'")
         return {}, text, 1
     end_idx = None
     for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
+        if is_fm_delim(lines[i]):
             end_idx = i
             break
     if end_idx is None:
@@ -89,45 +126,72 @@ def parse_frontmatter(path: pathlib.Path, rel: str, errors: list[str]) -> tuple[
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if raw.startswith("  - "):
+        m_item = FM_ITEM_RE.match(raw)
+        if m_item:
             if cur_list_key is None:
                 errors.append(f"{rel}:{lineno}: list item outside list field")
                 continue
-            item = raw[4:].strip()
+            item = unquote_scalar(m_item.group(1))
             if not item:
                 errors.append(f"{rel}:{lineno}: empty list item in {cur_list_key}")
                 continue
+            if item.startswith("#") or " #" in item:
+                errors.append(f"{rel}:{lineno}: inline YAML comments are not supported in frontmatter ({raw!r})")
+                continue
             fm[cur_list_key].append(item)
             continue
-        if ":" not in raw:
+        m_kv = FM_KV_RE.match(raw)
+        if not m_kv:
             errors.append(f"{rel}:{lineno}: malformed frontmatter line {raw!r}")
             continue
-        key, val = raw.split(":", 1)
-        key = key.strip()
-        val = val.strip()
+        key = m_kv.group(1)
+        val_raw = m_kv.group(2).strip()
         if key in fm:
             errors.append(f"{rel}:{lineno}: duplicate frontmatter key {key!r}")
             continue
         if key in list_keys:
-            if val:
-                errors.append(f"{rel}:{lineno}: list key {key!r} must not have inline value")
+            if val_raw:
+                errors.append(f"{rel}:{lineno}: list key {key!r} must not have inline value or inline comment ({val_raw!r})")
             fm[key] = []
             cur_list_key = key
         elif key in scalar_keys:
             cur_list_key = None
-            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-                val = val[1:-1]
-            fm[key] = val
+            is_quoted = len(val_raw) >= 2 and (
+                (val_raw[0] == '"' and val_raw[-1] == '"') or (val_raw[0] == "'" and val_raw[-1] == "'")
+            )
+            has_inline_comment = (
+                (key not in ("title", "summary") and (val_raw.startswith("#") or " #" in val_raw or "\t#" in val_raw))
+                or (key in ("title", "summary") and (val_raw.startswith("#") or "  #" in val_raw or "\t#" in val_raw))
+            )
+            if not is_quoted and has_inline_comment:
+                errors.append(
+                    f"{rel}:{lineno}: unquoted inline `#` comment in `{key}` is forbidden by klaw-tools subset ({val_raw!r})"
+                )
+            fm[key] = unquote_scalar(val_raw)
         else:
             cur_list_key = None
             errors.append(f"{rel}:{lineno}: unknown frontmatter key {key!r}")
 
-    for req in scalar_keys | list_keys:
+    for req in sorted(scalar_keys | list_keys):
         if req not in fm:
             errors.append(f"{rel}: missing required frontmatter key {req!r}")
 
     body = "\n".join(lines[end_idx + 1 :])
     return fm, body, end_idx + 2
+
+
+def parse_frontmatter(path: pathlib.Path, rel: str, errors: list[str]) -> tuple[dict[str, Any], str, int]:
+    return parse_frontmatter_text(path.read_text(encoding="utf-8"), rel, errors)
+
+
+def validate_strict_iso_date(val: str) -> bool:
+    if not ISO_DATE_RE.fullmatch(val):
+        return False
+    try:
+        dt.date.fromisoformat(val)
+        return True
+    except ValueError:
+        return False
 
 
 def validate_norm_source_path(src: str) -> str | None:
@@ -212,6 +276,7 @@ def check_markdown_body(
     expected_title: str | None,
     root: pathlib.Path,
     errors: list[str],
+    allow_retired_in_code_examples: bool = False,
 ) -> tuple[int, list[int]]:
     lines = body.split("\n")
     in_fence = False
@@ -245,13 +310,16 @@ def check_markdown_body(
                 in_fence = False
             continue
 
-        # Retired path check applies both inside and outside code fences in active guide docs.
-        for label, pat in RETIRED_PATTERNS:
-            for m in pat.finditer(raw):
-                matched = m.group(0)
-                if matched.endswith(".py") and (root / matched).is_file():
-                    continue
-                errors.append(f"{rel}:{lineno}: {label} `{matched}`")
+        if not (in_fence and allow_retired_in_code_examples):
+            for label, pat in RETIRED_PATTERNS:
+                for m in pat.finditer(raw):
+                    matched = m.group(0)
+                    if matched.endswith(".py") and (root / matched).is_file():
+                        continue
+                    # Allow explicit historical explanation of UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS in MAINTAINING.md
+                    if rel == "docs/guide/MAINTAINING.md" and "UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS" in raw:
+                        continue
+                    errors.append(f"{rel}:{lineno}: {label} `{matched}`")
 
         for label, pat in OUTDATED_CORPUS_PATTERNS:
             if pat.search(raw):
@@ -260,7 +328,6 @@ def check_markdown_body(
         if in_fence:
             continue
 
-        # Table column consistency check
         cols = count_table_cols(raw)
         if cols is not None:
             if table_start_cols is None:
@@ -328,6 +395,39 @@ def check_markdown_body(
     return h2_count, section_table_rows
 
 
+def check_maintaining_frontmatter_example(maint_raw: str, errors: list[str]) -> None:
+    m = re.search(r"```yaml\n(---\n.*?---\n)```", maint_raw, flags=re.DOTALL)
+    if not m:
+        errors.append("docs/guide/MAINTAINING.md: missing ```yaml frontmatter example block in section 1")
+        return
+    sample_errors: list[str] = []
+    fm, _, _ = parse_frontmatter_text(m.group(1).rstrip("\n"), "docs/guide/MAINTAINING.md(example)", sample_errors)
+    for e in sample_errors:
+        errors.append(f"docs/guide/MAINTAINING.md frontmatter example invalid: {e}")
+    if fm and not validate_strict_iso_date(str(fm.get("updated", ""))):
+        errors.append("docs/guide/MAINTAINING.md frontmatter example has non-YYYY-MM-DD `updated`")
+
+
+def audit_index_json_retired_paths(index_obj: Any, root: pathlib.Path, errors: list[str], path_prefix: str = "") -> None:
+    if isinstance(index_obj, dict):
+        for k, v in index_obj.items():
+            sub = f"{path_prefix}.{k}" if path_prefix else str(k)
+            audit_index_json_retired_paths(v, root, errors, sub)
+    elif isinstance(index_obj, list):
+        for idx, v in enumerate(index_obj):
+            sub = f"{path_prefix}[{idx}]"
+            audit_index_json_retired_paths(v, root, errors, sub)
+    elif isinstance(index_obj, str):
+        if UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS.get(path_prefix) == index_obj:
+            return
+        for label, pat in RETIRED_PATTERNS:
+            for m in pat.finditer(index_obj):
+                matched = m.group(0)
+                if matched.endswith(".py") and (root / matched).is_file():
+                    continue
+                errors.append(f"docs/guide/index.json:{path_prefix}: {label} `{matched}`")
+
+
 def sort_json_keys(v: Any) -> Any:
     if isinstance(v, dict):
         return {k: sort_json_keys(v[k]) for k in sorted(v.keys())}
@@ -393,10 +493,10 @@ def build_index(chapters_by_lang: dict[str, list[dict[str, Any]]]) -> dict[str, 
         "how_to_use": [
             "소스 파일을 바꿨으면 source_to_chapters 에서 그 파일을 찾아 해당 장을 다시 읽고 고친다.",
             "장을 고쳤으면 머리말의 updated·basis_commit 을 고치고 CHANGELOG.md 에 한 줄 남긴다.",
-            "그다음 rust/target/release/klaw-tools guide-check --write 를 돌린다. PDF 는 CI(guide-pdf)가 산출물로 만든다.",
+            UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS["how_to_use[2]"],
         ],
         "pdf_artifact": "GitHub Actions (guide-pdf)",
-        "pdf_build_cmd": "rust/target/release/klaw-tools guide-build",
+        "pdf_build_cmd": UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS["pdf_build_cmd"],
         "chapters": out_chapters,
         "source_to_chapters": s2c,
     }
@@ -424,24 +524,30 @@ def build_lang_status_table(chapters_by_lang: dict[str, list[dict[str, Any]]]) -
     en_map = {c["id"]: c for c in chapters_by_lang["en"]}
     paired = sorted(ko_map.values(), key=lambda c: (c["order"], c["id"]))
     rows = [
-        "| # | 장 ID | 한국어 갱신 (`basis_commit`) | English Updated (`basis_commit`) | 절 수 (`##` ko / en) | 판본 구성 |",
+        "| # | 장 ID | 한국어 갱신 (`basis_commit`) | English Updated (`basis_commit`) | 절 수 (`##` ko / en) | 절 수 대조 (en/ko) |",
         "|---|---|---|---|---|---|",
     ]
     for ko in paired:
         cid = ko["id"]
         en = en_map[cid]
-        scope = "1:1 대칭판" if cid in ("glossary", "faq", "contributing-and-workflow") or ko["h2"] == en["h2"] else "ko 상세본 / en 핵심 요약본"
+        ko_h2 = ko["h2"]
+        en_h2 = en["h2"]
+        scope = f"절 수 동일 ({en_h2}/{ko_h2}절)" if en_h2 == ko_h2 else f"핵심 요약 ({en_h2}/{ko_h2}절)"
         rows.append(
-            f"| {ko['order']:02d} | `{cid}` | {ko['updated']} (`{ko['basis_commit']}`) | {en['updated']} (`{en['basis_commit']}`) | {ko['h2']} / {en['h2']} | {scope} |"
+            f"| {ko['order']:02d} | `{cid}` | {ko['updated']} (`{ko['basis_commit']}`) | {en['updated']} (`{en['basis_commit']}`) | {ko_h2} / {en_h2} | {scope} |"
         )
     return "\n".join(rows)
 
 
-def replace_marker_block(text: str, start_marker: str, end_marker: str, payload: str, errors: list[str], label: str) -> str:
+def replace_marker_block(
+    text: str, start_marker: str, end_marker: str, payload: str, errors: list[str], label: str
+) -> str:
     s_cnt = text.count(start_marker)
     e_cnt = text.count(end_marker)
     if s_cnt != 1 or e_cnt != 1:
-        errors.append(f"docs/guide/README.md: expected exactly one {label} marker pair ({start_marker} .. {end_marker})")
+        errors.append(
+            f"docs/guide/README.md: expected exactly one {label} marker pair ({start_marker} .. {end_marker})"
+        )
         return text
     s_idx = text.index(start_marker) + len(start_marker)
     e_idx = text.index(end_marker)
@@ -451,9 +557,91 @@ def replace_marker_block(text: str, start_marker: str, end_marker: str, payload:
     return text[:s_idx] + "\n" + payload + "\n" + text[e_idx:]
 
 
+def normalize_intervals(raw_intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not raw_intervals:
+        return []
+    ordered = sorted(raw_intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def expand_intervals(intervals: list[tuple[int, int]]) -> set[int]:
+    pts: set[int] = set()
+    for lo, hi in intervals:
+        pts.update(range(lo, hi + 1))
+    return pts
+
+
+def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]]:
+    intervals: list[tuple[int, int]] = []
+    m_single = re.search(r"local\s+SYM_SINGLE\s*=\s*\{(.*?)\}", lua, flags=re.DOTALL)
+    if not m_single:
+        errors.append("docs/guide/tools/codeblock.lua: missing declarative `local SYM_SINGLE = { ... }` table")
+    else:
+        for m in re.finditer(r"\[\s*0x([0-9A-Fa-f]+)\s*\]\s*=\s*true", m_single.group(1)):
+            cp = int(m.group(1), 16)
+            intervals.append((cp, cp))
+
+    m_ranges = re.search(r"local\s+SYM_RANGES\s*=\s*\{(.*?)\n\}", lua, flags=re.DOTALL)
+    if not m_ranges:
+        errors.append("docs/guide/tools/codeblock.lua: missing declarative `local SYM_RANGES = { ... }` table")
+    else:
+        for m in re.finditer(r"\{\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*\}", m_ranges.group(1)):
+            lo = int(m.group(1), 16)
+            hi = int(m.group(2), 16)
+            if lo > hi:
+                errors.append(f"docs/guide/tools/codeblock.lua: inverted SYM_RANGES entry 0x{lo:04X}..0x{hi:04X}")
+            intervals.append((lo, hi))
+
+    m_fn = re.search(r"local\s+function\s+is_sym\s*\(cp\)(.*?)^end", lua, flags=re.DOTALL | re.MULTILINE)
+    if not m_fn:
+        errors.append("docs/guide/tools/codeblock.lua: missing `local function is_sym(cp)`")
+    else:
+        fn_body = m_fn.group(1)
+        if "is_wide_emoji" in fn_body or "0x" in fn_body:
+            errors.append(
+                "docs/guide/tools/codeblock.lua: `is_sym(cp)` must delegate strictly to `SYM_SINGLE` and `SYM_RANGES` without extra ad-hoc ranges"
+            )
+
+    return normalize_intervals(intervals)
+
+
+def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, int]]:
+    intervals: list[tuple[int, int]] = []
+    for m in re.finditer(
+        r'\\@tempcnta="([0-9A-Fa-f]+)\s*\\loop\s*\\XeTeXcharclass\\@tempcnta=\\guidesymclass\s*\\ifnum\\@tempcnta<"([0-9A-Fa-f]+)',
+        header,
+    ):
+        lo = int(m.group(1), 16)
+        hi = int(m.group(2), 16)
+        if lo > hi:
+            errors.append(f"docs/guide/tools/header.tex: inverted charclass loop 0x{lo:04X}..0x{hi:04X}")
+        intervals.append((lo, hi))
+
+    for m in re.finditer(r'\\XeTeXcharclass"([0-9A-Fa-f]+)=\\guidesymclass', header):
+        cp = int(m.group(1), 16)
+        intervals.append((cp, cp))
+
+    if not intervals:
+        errors.append("docs/guide/tools/header.tex: found 0 `\\guidesymclass` character mappings")
+    return normalize_intervals(intervals)
+
+
 def check_pdf_tools_static(guide_dir: pathlib.Path, errors: list[str]) -> None:
-    header = (guide_dir / "tools" / "header.tex").read_text(encoding="utf-8")
-    lua = (guide_dir / "tools" / "codeblock.lua").read_text(encoding="utf-8")
+    header_path = guide_dir / "tools" / "header.tex"
+    lua_path = guide_dir / "tools" / "codeblock.lua"
+    if not header_path.is_file() or not lua_path.is_file():
+        errors.append("docs/guide/tools/header.tex or codeblock.lua missing")
+        return
+
+    header = header_path.read_text(encoding="utf-8")
+    lua = lua_path.read_text(encoding="utf-8")
 
     for label, pat in RETIRED_PATTERNS:
         for fname, content in (("docs/guide/tools/header.tex", header), ("docs/guide/tools/codeblock.lua", lua)):
@@ -466,9 +654,48 @@ def check_pdf_tools_static(guide_dir: pathlib.Path, errors: list[str]) -> None:
         errors.append("docs/guide/tools/header.tex: missing required `\\guide*` macro undefined guard")
     if "TEXT_SYM" in lua or "MONO_SYM" in lua:
         errors.append("docs/guide/tools/codeblock.lua: legacy split TEXT_SYM/MONO_SYM tables must stay unified")
-    for required_snippet in ("local function is_sym(cp)", "local function expand_tabs(line)", "numberLines", "traverse = \"topdown\""):
+    for required_snippet in (
+        "local function is_sym(cp)",
+        "local function expand_tabs(line)",
+        "numberLines",
+        'traverse = "topdown"',
+    ):
         if required_snippet not in lua:
             errors.append(f"docs/guide/tools/codeblock.lua: missing `{required_snippet}`")
+
+    lua_intervals = parse_lua_sym_intervals(lua, errors)
+    tex_intervals = parse_tex_sym_intervals(header, errors)
+    if lua_intervals != tex_intervals:
+        lua_pts = expand_intervals(lua_intervals)
+        tex_pts = expand_intervals(tex_intervals)
+        only_lua = sorted(lua_pts - tex_pts)
+        only_tex = sorted(tex_pts - lua_pts)
+        msg_parts = []
+        if only_lua:
+            sample = ", ".join(f"U+{cp:04X}" for cp in only_lua[:8])
+            msg_parts.append(f"in codeblock.lua only ({len(only_lua)} cps, e.g. {sample})")
+        if only_tex:
+            sample = ", ".join(f"U+{cp:04X}" for cp in only_tex[:8])
+            msg_parts.append(f"in header.tex only ({len(only_tex)} cps, e.g. {sample})")
+        errors.append(
+            "docs/guide/tools/{codeblock.lua,header.tex}: symbol font routing sets diverge — "
+            + "; ".join(msg_parts)
+        )
+
+
+def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
+    wf_path = root / ".github" / "workflows" / "guide-pdf.yml"
+    if not wf_path.is_file():
+        return
+    wf = wf_path.read_text(encoding="utf-8")
+    for var in ("KLAW_LEAN4_REV", "KLAW_INGEST_REV", "KLAW_PARSER_REV", "KLAW_VERIFY_REV"):
+        m = re.search(rf"^\s*{var}:\s*(\S+)\s*$", wf, flags=re.MULTILINE)
+        if not m or not FULL_SHA_RE.fullmatch(m.group(1).strip("\"'")):
+            errors.append(f".github/workflows/guide-pdf.yml: `{var}` must be pinned to a 40-char commit SHA")
+    if "--branch " in wf:
+        errors.append(".github/workflows/guide-pdf.yml: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
+    if "||" in wf and "git clone" in wf:
+        errors.append(".github/workflows/guide-pdf.yml: silent `|| git clone` branch fallback forbidden")
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -492,12 +719,14 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
 \newcommand{\guidehyphenation}{\lefthyphenmin=62\relax\sloppy}
 """
 
+    # Title exercises representative characters from SYM_SINGLE (§, ·) and every SYM_RANGES block
+    # (α, —, •, …, ′, ₁, ℕ, ⊢, ⟦y⟧, ⤇) to prove title/body parity under \tracinglostchars=3.
     sample_md = (
-        "# 제목 ⊢ `ascii_code` 기호 {#chap-smoke}\n\n"
-        "본문 기호: ∀ ∃ ∧ ∨ ∈ ∉ ⊆ ⇒ ⟺ ∘ − ≤ ≥ ≠ ¬ ↔ α₁ ℕ ⟨2, 3⟩ ⟦R1⟧ ► ◄ ▼ △.\n\n"
+        "# 제목 § · α — • … ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ `ascii_code` 기호 {#chap-smoke}\n\n"
+        "본문 기호: § · α — • … ′ ₁ ∀ ∃ ∧ ∨ ∈ ∉ ⊆ ⇒ ⟺ ∘ − ≤ ≥ ≠ ¬ ↔ ℕ ⟨2, 3⟩ ⟦R1⟧ ► ◄ ▼ △ ⤇.\n\n"
         "인라인 코드: `a  b` (연속 공백), `crates/klaw-tools/src/guide_build.rs:very-long-identifier\\with:separators`, "
         "`∘ − ≤ ℕ α₁ ⟦R1⟧ 한글`.\n\n"
-        "```{.lean .numberLines startFrom=\"10\" title=\"Sample.lean\" #code-sample}\n"
+        '```{.lean .numberLines startFrom="10" title="Sample.lean" #code-sample}\n'
         "theorem t : ∀ x ∈ S, x ≤ 10 ∧ x ≠ 0 ⇒ ℕ ⊢ ⟨x⟩ := by\n"
         "\tdecide -- 탭 정렬\t열 확인 (ｱ 반각 / 한글 2칸)\n"
         "```\n\n"
@@ -510,7 +739,6 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         pre_file = td / "pre.tex"
         pre_file.write_text(pre_macros, encoding="utf-8")
 
-        # 1. Verify LaTeX output preserves bookmark symbol, consecutive spaces, and empty Verbatim
         tex_res = subprocess.run(
             [pandoc, "-f", "markdown", "-t", "latex", "--lua-filter", str(lua_path)],
             input=sample_md,
@@ -522,18 +750,26 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
             errors.append(f"pandoc latex filter test failed: {tex_res.stderr.strip()}")
         else:
             tex_out = tex_res.stdout
-            if "{제목 ⊢ ascii\\_code 기호}" not in tex_out and "{제목 ⊢ ascii_code 기호}" not in tex_out:
-                errors.append(f"PDF bookmark lost symbol in Header output: {tex_out[:240]!r}")
+            # Pandoc latex writer normalizes `—` to `---` and `…` to `\ldots{}` while keeping raw UTF-8 symbols intact.
+            expected_candidates = (
+                "{제목 § · α — • … ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
+                "{제목 § · α --- • \\ldots{} ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
+                "{제목 § · α --- • \\ldots ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
+            )
+            if not any(cand in tex_out for cand in expected_candidates):
+                errors.append(f"PDF bookmark lost symbol in Header output: {tex_out[:280]!r}")
             if "a ~b" not in tex_out:
                 errors.append("Inline Code failed to preserve consecutive spaces (`a ~b`)")
             if "numbers=left,numbersep=6pt,firstnumber=10" not in tex_out:
                 errors.append("CodeBlock failed to preserve `.numberLines` and `startFrom` attributes")
             if "lean \\gsym{·} Sample.lean" not in tex_out and "lean · Sample.lean" not in tex_out:
                 errors.append("CodeBlock failed to render fence language and title badge")
-            if "\\begin{Verbatim}[commandchars=\\\\\\{\\},fontsize=\\small,frame=leftline,framerule=0.6pt,rulecolor=\\color{guiderule},xleftmargin=4pt,framesep=6pt]\n\\end{Verbatim}" not in tex_out:
+            if (
+                "\\begin{Verbatim}[commandchars=\\\\\\{\\},fontsize=\\small,frame=leftline,framerule=0.6pt,rulecolor=\\color{guiderule},xleftmargin=4pt,framesep=6pt]\n\\end{Verbatim}"
+                not in tex_out
+            ):
                 errors.append("Empty CodeBlock produced unexpected blank line inside Verbatim")
 
-        # 2. Positive XeLaTeX compilation with \tracinglostchars=3
         out_pdf = td / "positive.pdf"
         pos_res = subprocess.run(
             [
@@ -563,7 +799,6 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         if pos_res.returncode != 0 or not out_pdf.is_file():
             errors.append(f"Positive XeLaTeX compile failed: {pos_res.stderr.strip()}")
 
-        # 3. Negative control A: missing required \guidechapprefix macro MUST fail
         bad_pre = td / "bad_pre.tex"
         bad_pre.write_text(
             "\n".join(line for line in pre_macros.splitlines() if "guidechapprefix" not in line) + "\n",
@@ -592,10 +827,11 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         if neg_macro.returncode == 0:
             errors.append("Negative control failed: missing \\guidechapprefix macro silently succeeded")
 
-        # 4. Negative control B: glyph missing from font MUST fail under \tracinglostchars=3
         unmapped_pre = td / "unmapped_pre.tex"
         unmapped_pre.write_text(
-            pre_macros.replace("Noto Sans CJK KR Bold", "DejaVu Sans Mono").replace("Noto Sans CJK KR", "DejaVu Sans Mono"),
+            pre_macros.replace("Noto Sans CJK KR Bold", "DejaVu Sans Mono").replace(
+                "Noto Sans CJK KR", "DejaVu Sans Mono"
+            ),
             encoding="utf-8",
         )
         neg_glyph = subprocess.run(
@@ -655,32 +891,35 @@ def git_commit_is_ancestor(root: pathlib.Path, rev: str) -> bool | None:
     return anc.returncode == 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Check or update docs/guide mechanical invariants.")
-    ap.add_argument("--root", default=None, help="Repository root (defaults to parent of scripts/)")
-    ap.add_argument("--write", action="store_true", help="Regenerate index.json and README.md marker tables")
-    ap.add_argument("--test-pdf", action="store_true", help="Run pandoc + XeLaTeX positive/negative regression tests")
-    args = ap.parse_args()
-
-    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+def check_guide_tree(
+    root: pathlib.Path,
+    write: bool = False,
+    quiet: bool = False,
+    min_chapter_pairs: int = MIN_CHAPTER_PAIRS,
+    min_glossary_sections: int = MIN_GLOSSARY_SECTIONS,
+    min_glossary_terms: int = MIN_GLOSSARY_TERMS,
+) -> tuple[list[str], dict[str, list[dict[str, Any]]], dict[str, list[int]]]:
     guide_dir = root / "docs" / "guide"
     errors: list[str] = []
-
-    if not guide_dir.is_dir():
-        print(f"FAIL: missing guide directory {guide_dir}", file=sys.stderr)
-        return 1
-
     chapters_by_lang: dict[str, list[dict[str, Any]]] = {"ko": [], "en": []}
     glossary_tables: dict[str, list[int]] = {}
+
+    if not guide_dir.is_dir():
+        return [f"missing guide directory {guide_dir}"], chapters_by_lang, glossary_tables
 
     for lang in LANGS:
         lang_dir = guide_dir / lang
         if not lang_dir.is_dir():
             errors.append(f"docs/guide/{lang}: directory missing")
             continue
+        md_files = sorted(lang_dir.glob("*.md"))
+        if len(md_files) < min_chapter_pairs:
+            errors.append(
+                f"docs/guide/{lang}: found {len(md_files)} chapter file(s), minimum required is {min_chapter_pairs} (vacuous pass forbidden)"
+            )
         seen_ids: set[str] = set()
         seen_orders: set[int] = set()
-        for p in sorted(lang_dir.glob("*.md")):
+        for p in md_files:
             rel = f"docs/guide/{lang}/{p.name}"
             m = CHAPTER_FILE_RE.match(p.name)
             if not m:
@@ -689,7 +928,7 @@ def main() -> int:
             file_order = int(m.group(1))
             file_id = m.group(2)
             fm, body, body_start = parse_frontmatter(p, rel, errors)
-            if not fm:
+            if not fm or any(req not in fm for req in ("id", "order", "lang", "title", "summary", "updated", "basis_commit", "sources", "keywords")):
                 continue
 
             if fm.get("id") != file_id:
@@ -709,10 +948,8 @@ def main() -> int:
                 errors.append(f"{rel}: empty summary")
 
             upd = str(fm.get("updated", ""))
-            try:
-                dt.date.fromisoformat(upd)
-            except ValueError:
-                errors.append(f"{rel}: invalid ISO calendar date `updated: {upd}`")
+            if not validate_strict_iso_date(upd):
+                errors.append(f"{rel}: invalid strict YYYY-MM-DD calendar date `updated: {upd}`")
 
             basis = str(fm.get("basis_commit", ""))
             if not HEX_COMMIT_RE.match(basis):
@@ -790,21 +1027,32 @@ def main() -> int:
                 f"chapter `{cid}`: ko basis_commit `{ko_c['basis_commit']}` != en basis_commit `{en_c['basis_commit']}`"
             )
 
-    if "ko" in glossary_tables and "en" in glossary_tables:
-        if glossary_tables["ko"] != glossary_tables["en"]:
+    if "glossary" not in ko_by_id or "glossary" not in en_by_id:
+        errors.append("docs/guide/{ko,en}/90-glossary.md: required `glossary` chapter pair is missing")
+    else:
+        ko_gl = glossary_tables.get("ko", [])
+        en_gl = glossary_tables.get("en", [])
+        if len(ko_gl) < min_glossary_sections or sum(ko_gl) < min_glossary_terms:
             errors.append(
-                f"docs/guide/en/90-glossary.md: glossary table row counts {glossary_tables['en']} "
-                f"do not match ko/90-glossary.md {glossary_tables['ko']}"
+                f"docs/guide/ko/90-glossary.md: expected >= {min_glossary_sections} tables and >= {min_glossary_terms} terms, got {ko_gl}"
+            )
+        if ko_gl != en_gl:
+            errors.append(
+                f"docs/guide/en/90-glossary.md: glossary table row counts {en_gl} do not match ko/90-glossary.md {ko_gl}"
             )
 
-    # Check README.md and MAINTAINING.md bodies
     readme_path = guide_dir / "README.md"
     maint_path = guide_dir / "MAINTAINING.md"
+    if not readme_path.is_file() or not maint_path.is_file():
+        errors.append("docs/guide/README.md or MAINTAINING.md missing")
+        return errors, chapters_by_lang, glossary_tables
+
     readme_raw = readme_path.read_text(encoding="utf-8").replace("\r\n", "\n")
     maint_raw = maint_path.read_text(encoding="utf-8").replace("\r\n", "\n")
 
     check_markdown_body("docs/guide/README.md", readme_raw, 1, None, root, errors)
     check_markdown_body("docs/guide/MAINTAINING.md", maint_raw, 1, None, root, errors)
+    check_maintaining_frontmatter_example(maint_raw, errors)
 
     if ("축약" not in readme_raw and "요약" not in readme_raw) or (
         "concise" not in readme_raw.lower() and "abridged" not in readme_raw.lower()
@@ -814,9 +1062,19 @@ def main() -> int:
         )
 
     check_pdf_tools_static(guide_dir, errors)
+    check_workflow_pinning(root, errors)
 
-    if not errors or args.write:
+    index_path = guide_dir / "index.json"
+    if index_path.is_file() and not write:
+        try:
+            on_disk_index = json.loads(index_path.read_text(encoding="utf-8"))
+            audit_index_json_retired_paths(on_disk_index, root, errors)
+        except json.JSONDecodeError as exc:
+            errors.append(f"docs/guide/index.json: invalid JSON ({exc})")
+
+    if (not errors or write) and set(ko_by_id) == set(en_by_id) and ko_by_id:
         index_obj = build_index(chapters_by_lang)
+        audit_index_json_retired_paths(index_obj, root, errors)
         index_text = json.dumps(index_obj, ensure_ascii=False, indent=2) + "\n"
         toc_block = build_toc(index_obj)
         status_block = build_lang_status_table(chapters_by_lang)
@@ -826,11 +1084,11 @@ def main() -> int:
             updated_readme, STATUS_START, STATUS_END, status_block, errors, "guide-lang-status"
         )
 
-        index_path = guide_dir / "index.json"
-        if args.write and not errors:
+        if write and not errors:
             index_path.write_text(index_text, encoding="utf-8", newline="\n")
             readme_path.write_text(updated_readme, encoding="utf-8", newline="\n")
-            print("wrote docs/guide/index.json and docs/guide/README.md")
+            if not quiet:
+                print("wrote docs/guide/index.json and docs/guide/README.md")
         else:
             cur_index = index_path.read_text(encoding="utf-8").replace("\r\n", "\n") if index_path.is_file() else ""
             if cur_index != index_text:
@@ -841,6 +1099,195 @@ def main() -> int:
                 errors.append(
                     "docs/guide/README.md TOC or language-status table is out of sync (run `python3 scripts/check_guide.py --write`)"
                 )
+
+    return errors, chapters_by_lang, glossary_tables
+
+
+def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
+    """Positive/negative fixture self-tests proving every mechanical gate catches violations (INV-03/INV-10)."""
+    failures: list[str] = []
+    real_lua = (real_root / "docs" / "guide" / "tools" / "codeblock.lua").read_text(encoding="utf-8")
+    real_tex = (real_root / "docs" / "guide" / "tools" / "header.tex").read_text(encoding="utf-8")
+    real_maint = (real_root / "docs" / "guide" / "MAINTAINING.md").read_text(encoding="utf-8")
+
+    def seed_fixture(td: pathlib.Path) -> None:
+        for sub in ("docs/guide/ko", "docs/guide/en", "docs/guide/tools", ".github/workflows", "scripts"):
+            (td / sub).mkdir(parents=True, exist_ok=True)
+        (td / "scripts/check_guide.py").write_text("# stub\n", encoding="utf-8")
+        (td / "docs/guide/tools/codeblock.lua").write_text(real_lua, encoding="utf-8")
+        (td / "docs/guide/tools/header.tex").write_text(real_tex, encoding="utf-8")
+        (td / "docs/guide/MAINTAINING.md").write_text(real_maint, encoding="utf-8")
+        (td / ".github/workflows/guide-pdf.yml").write_text(
+            "env:\n"
+            "  KLAW_LEAN4_REV: 57fc81ad41af89015fbd2beb04160998de4a6544\n"
+            "  KLAW_INGEST_REV: d1596be465e072417bea80d4ab1fa7c155d1a95b\n"
+            "  KLAW_PARSER_REV: dba05f185e43f590d666dcdecbb032ff4388fd80\n"
+            "  KLAW_VERIFY_REV: 5c8b20be5621320f2fe7b44ce87e2e8f5f518ca6\n",
+            encoding="utf-8",
+        )
+        for lang, t0, t90 in (("ko", "머리말", "용어집"), ("en", "Preface", "Glossary")):
+            (td / f"docs/guide/{lang}/00-preface.md").write_text(
+                f"---\nid: preface\norder: 0\nlang: {lang}\ntitle: {t0}\nsummary: s\n"
+                "updated: 2026-12-19\nbasis_commit: d2866da6823b\nsources:\n  - crates/klaw-build/src/main.rs\n"
+                f"keywords:\n  - k\n---\n\n# {t0}\n\n## 1. 개요\n\n| A | B |\n|---|---|\n| 1 | 2 |\n",
+                encoding="utf-8",
+            )
+            (td / f"docs/guide/{lang}/90-glossary.md").write_text(
+                f"---\nid: glossary\norder: 90\nlang: {lang}\ntitle: {t90}\nsummary: g\n"
+                "updated: 2026-12-19\nbasis_commit: d2866da6823b\nsources:\n  - docs/RIGOR.md\n"
+                f"keywords:\n  - g\n---\n\n# {t90}\n\n## 1. S1\n\n| T | D |\n|---|---|\n| a | b |\n\n"
+                "## 2. S2\n\n| T | D |\n|---|---|\n| c | d |\n",
+                encoding="utf-8",
+            )
+        (td / "docs/guide/README.md").write_text(
+            "# Guide\n\n한국어 상세본과 영어 핵심 요약(concise companion) 판본 안내입니다.\n\n"
+            f"{TOC_START}\n{TOC_END}\n\n## 언어별 상태\n\n{STATUS_START}\n{STATUS_END}\n",
+            encoding="utf-8",
+        )
+        errs, _, _ = check_guide_tree(td, write=True, quiet=True, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2)
+        if errs:
+            failures.append(f"self-test baseline `--write` failed: {errs}")
+
+    with tempfile.TemporaryDirectory() as base_str:
+        base = pathlib.Path(base_str)
+
+        # Positive baseline
+        pos_dir = base / "pos"
+        seed_fixture(pos_dir)
+        pos_errs, _, _ = check_guide_tree(
+            pos_dir, write=False, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2
+        )
+        if pos_errs:
+            failures.append(f"self-test positive baseline failed: {pos_errs}")
+
+        def expect_fail(case_name: str, mutate_fn: Any, min_pairs: int = 2) -> None:
+            case_dir = base / case_name
+            shutil.copytree(pos_dir, case_dir)
+            mutate_fn(case_dir)
+            errs, _, _ = check_guide_tree(
+                case_dir, write=False, min_chapter_pairs=min_pairs, min_glossary_sections=2, min_glossary_terms=2
+            )
+            if not errs:
+                failures.append(f"self-test negative control `{case_name}` unexpectedly passed")
+
+        # 1. Vacuous / insufficient chapter count
+        expect_fail("neg_min_chapters", lambda d: None, min_pairs=21)
+        # 2. Missing glossary pair
+        expect_fail(
+            "neg_missing_glossary",
+            lambda d: ((d / "docs/guide/ko/90-glossary.md").unlink(), (d / "docs/guide/en/90-glossary.md").unlink()),
+            min_pairs=1,
+        )
+        # 3. Glossary row drift
+        expect_fail(
+            "neg_glossary_drift",
+            lambda d: (d / "docs/guide/en/90-glossary.md").write_text(
+                (d / "docs/guide/en/90-glossary.md").read_text(encoding="utf-8") + "| extra | row |\n",
+                encoding="utf-8",
+            ),
+        )
+        # 4. Duplicate heading anchor slug
+        expect_fail(
+            "neg_dup_slug",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "\n### 원칙\n\n본문\n\n### 원칙\n",
+                encoding="utf-8",
+            ),
+        )
+        # 5. Broken table column count
+        expect_fail(
+            "neg_table_cols",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "| 1 | 2 | 3 |\n",
+                encoding="utf-8",
+            ),
+        )
+        # 6. Retired Python / legacy rust/ path in chapter body
+        expect_fail(
+            "neg_retired_path",
+            lambda d: (d / "docs/guide/en/00-preface.md").write_text(
+                (d / "docs/guide/en/00-preface.md").read_text(encoding="utf-8") + "\nRun `python3 ksem/old.py`.\n",
+                encoding="utf-8",
+            ),
+        )
+        # 7. Retired path injected into non-allowlisted index.json field
+        def inject_bad_index(d: pathlib.Path) -> None:
+            idx_p = d / "docs/guide/index.json"
+            obj = json.loads(idx_p.read_text(encoding="utf-8"))
+            obj["about"] = "legacy rust/klaw-db/src/lib.rs reference"
+            idx_p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        expect_fail("neg_index_retired", inject_bad_index)
+        # 8. Stale corpus figure
+        expect_fail(
+            "neg_stale_figure",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "\n코퍼스 29,508건 (96.75%).\n",
+                encoding="utf-8",
+            ),
+        )
+        # 9. README TOC/status desync
+        expect_fail(
+            "neg_readme_desync",
+            lambda d: (d / "docs/guide/README.md").write_text(
+                (d / "docs/guide/README.md").read_text(encoding="utf-8").replace("00-preface.md", "99-stale.md"),
+                encoding="utf-8",
+            ),
+        )
+        # 10. Lua vs header.tex symbol range drift
+        expect_fail(
+            "neg_sym_drift",
+            lambda d: (d / "docs/guide/tools/header.tex").write_text(
+                (d / "docs/guide/tools/header.tex")
+                .read_text(encoding="utf-8")
+                .replace('\\XeTeXcharclass"00B7=\\guidesymclass\n', ""),
+                encoding="utf-8",
+            ),
+        )
+        # 11. Compact non-ISO date `20261219` and unquoted inline `#` comment
+        expect_fail(
+            "neg_compact_date",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md")
+                .read_text(encoding="utf-8")
+                .replace("updated: 2026-12-19", "updated: 20261219"),
+                encoding="utf-8",
+            ),
+        )
+        expect_fail(
+            "neg_inline_yaml_comment",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md")
+                .read_text(encoding="utf-8")
+                .replace("order: 0", "order: 0 # inline comment"),
+                encoding="utf-8",
+            ),
+        )
+        # 12. Unpinned workflow `--branch`
+        expect_fail(
+            "neg_unpinned_workflow",
+            lambda d: (d / ".github/workflows/guide-pdf.yml").write_text(
+                (d / ".github/workflows/guide-pdf.yml").read_text(encoding="utf-8") + "\n# --branch main\n",
+                encoding="utf-8",
+            ),
+        )
+
+    return failures
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Check or update docs/guide mechanical invariants.")
+    ap.add_argument("--root", default=None, help="Repository root (defaults to parent of scripts/)")
+    ap.add_argument("--write", action="store_true", help="Regenerate index.json and README.md marker tables")
+    ap.add_argument("--test-pdf", action="store_true", help="Run pandoc + XeLaTeX positive/negative regression tests")
+    ap.add_argument("--skip-self-test", action="store_true", help="Skip built-in Markdown fixture self-tests")
+    args = ap.parse_args()
+
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+    errors, chapters_by_lang, glossary_tables = check_guide_tree(root, write=args.write)
+
+    if not args.write and not args.skip_self_test:
+        errors.extend(run_markdown_self_tests(root))
 
     if args.test_pdf:
         errors.extend(run_pdf_regression_tests(root))
@@ -854,6 +1301,7 @@ def main() -> int:
     print(
         f"guide check ok ({len(chapters_by_lang['ko'])} ko/en chapter pairs, "
         f"{sum(glossary_tables.get('ko', []))} glossary terms"
+        f"{', self-tests ok' if not args.write and not args.skip_self_test else ''}"
         f"{', pdf tests ok' if args.test_pdf else ''})"
     )
     return 0

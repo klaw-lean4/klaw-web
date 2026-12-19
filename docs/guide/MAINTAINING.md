@@ -4,18 +4,24 @@
 
 ## 1. 장(章) 파일의 머리말
 
-장 파일은 모두 다음 머리말로 시작합니다. 머리말이 이 장에 대한 **하나뿐인 원본 정보**이고, `index.json`과 `README.md` 차례는 여기서 만들어집니다.
+장 파일은 모두 다음 머리말로 시작합니다. 머리말이 이 장에 대한 **하나뿐인 원본 정보**이고, `index.json`과 `README.md` 차례는 여기서 만들어집니다. `klaw-tools guide-check`와 `scripts/check_guide.py`가 동일한 줄 단위 YAML 부분집합을 쓰므로, 주석은 값 옆 인라인(`key: val # 주석`)이 아니라 단독 `# …` 줄로만 적고 시작·종료 구분선은 공백 없는 `---` 줄을 씁니다.
 
 ```yaml
 ---
-id: pipeline              # 파일 이름의 번호 뒤 부분과 같아야 함 (06-pipeline.md → pipeline)
-order: 6                  # 파일 이름의 번호와 같아야 함
-lang: ko                  # ko 또는 en (디렉터리와 같아야 함)
+# 파일 이름의 번호 뒤 부분과 같아야 함 (06-pipeline.md → pipeline)
+id: pipeline
+# 파일 이름의 번호와 같아야 함
+order: 6
+# ko 또는 en (디렉터리와 같아야 함)
+lang: ko
 title: 파이프라인 한 바퀴
 summary: 한 줄 요약 (색인과 차례에 쓰임)
-updated: 2026-12-19       # 내용을 마지막으로 원문·코드와 대조한 날
-basis_commit: d2866da6823b # 그때 대조한 코드의 커밋 (git rev-parse --short=12 HEAD)
-sources:                  # 이 장이 설명하는 소스 파일·디렉터리 (저장소 루트 기준)
+# 내용을 마지막으로 원문·코드와 대조한 날 (엄격한 YYYY-MM-DD 형식)
+updated: 2026-12-19
+# 그때 대조한 코드의 커밋 (7~40자리 소문자 16진수 해시)
+basis_commit: d2866da6823b
+# 이 장이 설명하는 소스 파일·디렉터리 (저장소 루트 기준 정규화 상대 경로)
+sources:
   - crates/klaw-build/src/main.rs
 keywords:
   - 파이프라인
@@ -26,18 +32,18 @@ keywords:
 - `basis_commit`은 반드시 `develop`에 있는 커밋(`git merge-base HEAD origin/develop` 또는 `origin/develop`)을 적습니다. 작업 브랜치의 커밋을 적으면 squash 머지 뒤 `develop`의 조상이 아니게 됩니다.
 - `sources`는 ko·en 짝이 같아야 합니다. 장이 새 파일을 설명하게 되면 두 언어 모두에 넣습니다.
 - `sources`는 저장소 루트 기준으로 정규화된 상대 경로입니다. `./x`, `x//y`, `../x`, 절대 경로, 끝의 `/`, 같은 경로의 중복은 검사기가 거부합니다.
-- `updated`는 실제 달력 날짜여야 하고, `basis_commit`은 7~40자리 16진수 커밋 해시여야 합니다. `HEAD`나 브랜치·태그 이름은 쓸 수 없습니다.
+- `updated`는 하이픈이 포함된 `YYYY-MM-DD` 실제 달력 날짜여야 하고(`20261219` 같은 축약형 불가), `basis_commit`은 7~40자리 소문자 16진수 커밋 해시여야 합니다. `HEAD`나 브랜치·태그 이름은 쓸 수 없습니다.
 - `title`과 `summary`는 비어 있지 않은 값이어야 합니다. 머리말에 같은 칸을 두 번 쓰거나, 목록 칸이 아닌 칸 뒤에 `  - …` 항목을 쓰면 오류입니다.
 - 본문은 코드 블록 밖에서 `# 제목` 하나로 시작하고, 그 제목은 머리말 `title`과 같아야 합니다(코드 블록 안의 `# 주석`은 제목이 아닙니다).
-- 장 `id`와 `order`는 언어 안에서 유일해야 하고, 한 언어에 장이 하나도 없으면 실패합니다.
+- 장 `id`와 `order`는 언어 안에서 유일해야 하고, 한 언어에 장이 하나도 없거나 필수 부록(`90-glossary.md`)이 빠지면 실패합니다.
 
 ## 2. 코드를 바꾼 사람이 할 일
 
 1. `klaw-tools guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
-2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 한국어판(`ko/`)은 상세 해설판, 영어판(`en/`)은 핵심 요약(축약) 대조판이므로 범위 차이는 `README.md`의 언어별 상태표에 투명하게 드러내되, 두 언어의 `updated`·`basis_commit`·명령·수치는 함께 맞춥니다.
+2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 한국어판(`ko/`)은 상세 해설판, 영어판(`en/`)은 핵심 요약(축약) 대조판이므로 절 수 구성 차이는 `README.md`의 언어별 상태표에 측정값 그대로 드러내되, 두 언어의 `updated`·`basis_commit`·명령·수치는 함께 맞춥니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
-4. `python3 scripts/check_guide.py --write` 및 `klaw-tools guide-check --write` 로 색인, 주 차례, 언어별 갱신일·분량 대조표를 다시 만듭니다.
-5. `python3 scripts/check_guide.py` 와 `klaw-tools guide-check` 가 통과하는지 확인합니다(기본 실행과 CI는 표 열 수·제목 단계/중복 앵커·퇴역 경로·용어집 행 대칭·기호표 정합과 색인 일치를 실패 게이트로 검사합니다; PDF 빌드 뒤 CI는 `python3 scripts/check_guide.py --test-pdf` 및 `--check-pdf`로 누락 글자(`Missing character`, `\tracinglostchars=3`)와 해시 일치까지 확인합니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 `docs/guide/**` 변경 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `klaw-tools guide-build`를 돌립니다.
+4. `python3 scripts/check_guide.py --write` 및 `klaw-tools guide-check --write` 로 색인, 주 차례, 언어별 갱신일·절 수 대조표를 다시 만듭니다.
+5. `python3 scripts/check_guide.py` 와 `klaw-tools guide-check` 가 통과하는지 확인합니다(기본 실행과 CI는 표 열 수·제목 단계/중복 앵커·퇴역 경로·용어집 행 대칭·`codeblock.lua`/`header.tex` 기호 범위 1:1 동치·색인 일치와 내장 음성 대조 자가시험을 실패 게이트로 검사합니다; PDF 빌드 뒤 CI는 `python3 scripts/check_guide.py --test-pdf` 및 `--check-pdf`로 누락 글자(`Missing character`, `\tracinglostchars=3`)와 해시 일치까지 확인합니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 고정된 커밋 해시(SHA) 입력 위에서 `docs/guide/**` 변경 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `klaw-tools guide-build`를 돌립니다.
 
 ## 3. 새 장을 더할 때
 
@@ -66,15 +72,14 @@ keywords:
 ## 6. 에이전트를 위한 요약
 
 - 색인: `docs/guide/index.json` → `source_to_chapters["crates/klaw-build/src/main.rs"]` 처럼 찾습니다.
-- 검사: `python3 scripts/check_guide.py` 및 `klaw-tools guide-check` (실패 = 형식·짝·색인·차례·표 열·중복 제목 앵커·퇴역 경로·기호표 불일치, 경고 = 신선도·PDF).
+- 교차 저장소 `index.json` 호환 예외 기록: `docs/guide/index.json` 상단의 `how_to_use[2]`와 `pdf_build_cmd` 두 문자열은 상위 `klaw-lean4` 저장소 `crates/klaw-tools/src/guide_check.rs`(`build_index`)가 바이트 단위로 대조하는 고정 출력입니다. 상위 `klaw-tools` 생성기가 갱신되기 전까지는 이 두 필드만 `scripts/check_guide.py`에 명시적 예외(`UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS`)로 기록하고, `index.json`의 나머지 모든 필드(`chapters`, `source_to_chapters` 등)는 퇴역 경로 검사를 엄격히 적용합니다.
+- 검사: `python3 scripts/check_guide.py` 및 `klaw-tools guide-check` (실패 = 형식·짝·색인·차례·표 열·중복 제목 앵커·퇴역 경로·기호표 불일치·자가시험 실패, 경고 = 신선도·PDF).
 - 해설서 갱신은 실행 파이프라인과 무관합니다. 해설서를 이유로 코드나 Lean을 바꾸지 않습니다.
 - 해설서 문장은 LLM이 초안을 써도 되지만, 수치·파일 경로·정리 이름은 반드시 저장소에서 다시 확인합니다.
 
----
-
 ## English summary
 
-- Every chapter starts with the front matter above; it is the single source of truth for `index.json` and the table of contents.
+- Every chapter starts with the line-based YAML front matter subset above (full-line `#` comments only, strict `YYYY-MM-DD` `updated`, 7..40 lowercase hex `basis_commit`); it is the single source of truth for `index.json` and the table of contents.
 - After changing code, run `klaw-tools guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `python3 scripts/check_guide.py --write` (or `klaw-tools guide-check --write`), verify `python3 scripts/check_guide.py`, and rebuild PDFs with `klaw-tools guide-build` if you can.
 - Follow the repository rules: factual, value-neutral statements only; official legal sources only; do not inflate grades.
 - Avoid GitHub-only markdown (alerts, `<details>`, mermaid) and `$` math, since the same sources are typeset to PDF.
