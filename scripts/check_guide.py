@@ -592,6 +592,82 @@ def expand_intervals(intervals: list[tuple[int, int]]) -> set[int]:
     return pts
 
 
+def _strip_lua_comments_strings(lua: str) -> str:
+    """Blank out Lua comments and string literals, preserving offsets/newlines.
+
+    Occurrence accounting for the symbol tables must see code only: a mention
+    in a comment is not a reference, and a reference cannot hide in a string
+    that is later loaded (dynamic loading is forbidden below).
+    """
+    out = list(lua)
+    i, n = 0, len(lua)
+    while i < n:
+        if lua.startswith("--[[", i) or lua.startswith("[[", i):
+            start = i
+            i = lua.find("]]", i + 2)
+            i = n if i == -1 else i + 2
+            for j in range(start, i):
+                if out[j] != "\n":
+                    out[j] = " "
+        elif lua.startswith("--", i):
+            start = i
+            i = lua.find("\n", i)
+            i = n if i == -1 else i
+            for j in range(start, i):
+                out[j] = " "
+        elif lua[i] in "\"'":
+            quote = lua[i]
+            start = i
+            i += 1
+            while i < n and lua[i] != quote:
+                i += 2 if lua[i] == "\\" else 1
+            i = min(i + 1, n)
+            for j in range(start, i):
+                if out[j] != "\n":
+                    out[j] = " "
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _lua_helper_intervals(code: str, name: str, errors: list[str]) -> list[tuple[int, int]]:
+    """Parse a classification helper as a pure disjunction of hex ranges.
+
+    The helper body may contain nothing but `return`, parentheses, `or`, the
+    range comparisons themselves, and (for `is_cjk_font`) one delegation to
+    `is_halfwidth_cjk(cp)`. Any other token -- an ad-hoc code point, a call
+    to another helper, a decimal comparison -- is rejected, so the helper
+    cannot silently change `is_sym` semantics (INV-03/INV-10).
+    """
+    defs = len(re.findall(rf"function\s+{name}\b", code))
+    if defs != 1:
+        errors.append(
+            f"docs/guide/tools/codeblock.lua: `{name}` must be defined exactly once (found {defs})"
+        )
+        return []
+    if re.search(rf"(?<![A-Za-z0-9_]){name}\s*=(?!=)", code):
+        errors.append(f"docs/guide/tools/codeblock.lua: `{name}` must not be reassigned")
+    m = re.search(rf"local\s+function\s+{name}\s*\(cp\)(.*?)^end", code, flags=re.DOTALL | re.MULTILINE)
+    if not m:
+        errors.append(f"docs/guide/tools/codeblock.lua: missing `local function {name}(cp)`")
+        return []
+    body = m.group(1)
+    intervals = [
+        (int(lo, 16), int(hi, 16))
+        for lo, hi in re.findall(r"cp\s*>=\s*0x([0-9A-Fa-f]+)\s+and\s+cp\s*<=\s*0x([0-9A-Fa-f]+)", body)
+    ]
+    residue = re.sub(r"cp\s*>=\s*0x[0-9A-Fa-f]+\s+and\s+cp\s*<=\s*0x[0-9A-Fa-f]+", " ", body)
+    if name == "is_cjk_font":
+        residue = residue.replace("is_halfwidth_cjk(cp)", " ")
+    residue = re.sub(r"\b(?:return|or)\b|[()\s]", "", residue)
+    if residue or not intervals:
+        errors.append(
+            f"docs/guide/tools/codeblock.lua: `{name}(cp)` must be a pure disjunction of "
+            f"`cp >= 0x.... and cp <= 0x....` ranges (residue {residue[:40]!r})"
+        )
+    return intervals
+
+
 def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
     m_single = re.search(r"local\s+SYM_SINGLE\s*=\s*\{(.*?)\}", lua, flags=re.DOTALL)
@@ -627,82 +703,70 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
                 errors.append(f"docs/guide/tools/codeblock.lua: inverted SYM_RANGES entry 0x{lo:04X}..0x{hi:04X}")
             intervals.append((lo, hi))
 
-    # The tables must be declarative: a second declaration, element write, or
-    # table mutation after the declaration would add routed symbols the parity
-    # count never sees (INV-03/INV-10).
-    for tbl in ("SYM_SINGLE", "SYM_RANGES"):
-        decl_total = len(re.findall(rf"local\s+{tbl}\s*=\s*\{{", lua))
+    # The tables must be declarative and unaliased: every code occurrence of
+    # each table name is accounted for (declaration plus the pinned `is_sym`
+    # references). An alias (`local S = SYM_SINGLE`), a metatable, or any
+    # other value-position use adds an occurrence and is rejected, so routed
+    # symbols cannot diverge from the parity set (INV-03/INV-10).
+    code = _strip_lua_comments_strings(lua)
+    for forbidden in ("setmetatable", "getmetatable", "rawset", "rawget", "debug", "loadstring", "require", "_G", "_ENV"):
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(forbidden)}(?![A-Za-z0-9_])", code):
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: `{forbidden}` is forbidden (symbol tables must stay declarative)"
+            )
+    if re.search(r"(?<![A-Za-z0-9_])load\s*\(", code):
+        errors.append("docs/guide/tools/codeblock.lua: `load(...)` is forbidden (symbol tables must stay declarative)")
+    expected_occurrences = {"SYM_SINGLE": 2, "SYM_RANGES": 3}
+    for tbl, expected in expected_occurrences.items():
+        decl_total = len(re.findall(rf"local\s+{tbl}\s*=\s*\{{", code))
         if decl_total != 1:
             errors.append(
                 f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared exactly once (found {decl_total})"
             )
-        decl = re.search(rf"local\s+{tbl}\s*=\s*\{{", lua)
-        name_pos = lua.find(tbl, decl.start()) if decl else -1
-        for m_assign in re.finditer(rf"(?<![A-Za-z0-9_]){tbl}\s*(?:\[[^\]]*\])?\s*=(?!=)", lua):
-            if m_assign.start() != name_pos:
-                errors.append(
-                    f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared once and never mutated (write at offset {m_assign.start()})"
-                )
-        if re.search(rf"\b(?:table\.(?:insert|remove|move|sort)|rawset)\s*\(\s*{tbl}\b", lua):
+        occurrences = len(re.findall(rf"(?<![A-Za-z0-9_]){tbl}(?![A-Za-z0-9_])", code))
+        if occurrences != expected:
             errors.append(
-                f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared once and never mutated (table mutation call)"
+                f"docs/guide/tools/codeblock.lua: `{tbl}` must occur exactly {expected} times in code "
+                f"(declaration + pinned `is_sym` references, no alias/metatable/mutation; found {occurrences})"
             )
 
-    is_sym_defs = len(re.findall(r"(?:local\s+)?function\s+is_sym\b", lua))
+    # `is_sym` itself is pinned to its canonical body: it may only exclude
+    # the declarative CJK/zero-width helpers and consult the two tables.
+    is_sym_defs = len(re.findall(r"function\s+is_sym\b", code))
     if is_sym_defs != 1:
         errors.append(
             f"docs/guide/tools/codeblock.lua: `is_sym` must be defined exactly once (found {is_sym_defs})"
         )
-    if re.search(r"(?<![A-Za-z0-9_])is_sym\s*=(?!=)", lua):
+    if re.search(r"(?<![A-Za-z0-9_])is_sym\s*=(?!=)", code):
         errors.append("docs/guide/tools/codeblock.lua: `is_sym` must not be reassigned after its definition")
-    m_fn = re.search(r"local\s+function\s+is_sym\s*\(cp\)(.*?)^end", lua, flags=re.DOTALL | re.MULTILINE)
+    m_fn = re.search(r"local\s+function\s+is_sym\s*\(cp\)(.*?)^end", code, flags=re.DOTALL | re.MULTILINE)
+    canonical_is_sym = (
+        "if is_cjk_font(cp) or is_zero_width(cp) then return false end "
+        "if SYM_SINGLE[cp] then return true end "
+        "for i = 1, #SYM_RANGES do local r = SYM_RANGES[i] "
+        "if cp >= r[1] and cp <= r[2] then return true end end return false"
+    )
     if not m_fn:
         errors.append("docs/guide/tools/codeblock.lua: missing `local function is_sym(cp)`")
-    else:
-        fn_body = m_fn.group(1)
-        # No ad-hoc code points: hex literals, decimal comparisons against cp
-        # (e.g. `or cp == 9731`), or wide-emoji delegation all bypass parity.
-        if (
-            "is_wide_emoji" in fn_body
-            or "0x" in fn_body
-            or re.search(r"\bcp\s*(?:==|~=|<=|>=|<|>)\s*\(*\s*\d", fn_body)
-            or re.search(r"\d\s*\)*\s*(?:<=|>=|<|>)\s*cp\b", fn_body)
-        ):
-            errors.append(
-                "docs/guide/tools/codeblock.lua: `is_sym(cp)` must delegate strictly to `SYM_SINGLE` and `SYM_RANGES` without extra ad-hoc ranges"
-            )
-        # The body may only reference the two tables and the allowlisted helpers:
-        # a helper such as `extra_sym(cp)` would hide an ad-hoc range from the
-        # literal/comparison checks above (INV-03/INV-10).
-        allowed_idents = {
-            "cp",
-            "SYM_SINGLE",
-            "SYM_RANGES",
-            "is_cjk_font",
-            "is_zero_width",
-            "i",
-            "r",
-            "if",
-            "then",
-            "return",
-            "true",
-            "false",
-            "for",
-            "do",
-            "local",
-            "end",
-            "and",
-            "or",
-            "not",
-            "nil",
-        }
-        unknown = sorted(
-            {t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", fn_body) if t not in allowed_idents}
+    elif " ".join(m_fn.group(1).split()) != canonical_is_sym:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `is_sym(cp)` body must stay in the pinned canonical form "
+            "delegating strictly to `is_cjk_font`/`is_zero_width` exclusion plus `SYM_SINGLE`/`SYM_RANGES`"
         )
-        if unknown:
+
+    # The exclusion helpers are declarative range disjunctions and must stay
+    # disjoint from the symbol set: an overlapping helper range would make
+    # Lua exclude a code point that header.tex routes to the symbol font.
+    sym_pts = expand_intervals(normalize_intervals(intervals))
+    for helper in ("is_halfwidth_cjk", "is_cjk_font", "is_zero_width", "is_wide_emoji"):
+        helper_intervals = _lua_helper_intervals(code, helper, errors)
+        if helper == "is_wide_emoji":
+            continue  # display width only; not part of symbol routing
+        overlap = sorted(expand_intervals(normalize_intervals(helper_intervals)) & sym_pts)
+        if overlap:
             errors.append(
-                "docs/guide/tools/codeblock.lua: `is_sym(cp)` references identifiers outside the SYM_SINGLE/SYM_RANGES allowlist: "
-                + ", ".join(unknown)
+                f"docs/guide/tools/codeblock.lua: `{helper}` ranges overlap the symbol set "
+                f"({len(overlap)} cps, e.g. U+{overlap[0]:04X}); Lua/TeX routing would diverge"
             )
 
     return normalize_intervals(intervals)
@@ -710,43 +774,82 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
 
 def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
-    parsed = 0
+    # TeX comments cannot carry routing; strip them before accounting.
+    code = re.sub(r"(?<!\\)%[^\n]*", "", header)
+    # Each symbol loop must match the pinned canonical form exactly: start
+    # assignment, charclass routing, `< hi` guard, `advance by 1`, repeat.
+    # Any extra token in the loop body (e.g. reassigning \@tempcnta) breaks
+    # the match and is reported by the accounting below instead of silently
+    # changing which code points are routed (INV-03/INV-10).
     loop_re = re.compile(
-        r'\\@tempcnta\s*=\s*"([0-9A-Fa-f]+)\s*\\loop\b(?P<body>.*?)\\repeat', flags=re.DOTALL
+        r'\\@tempcnta\s*=\s*"([0-9A-Fa-f]+)\s+\\loop\s+'
+        r"\\XeTeXcharclass\\@tempcnta=\\guidesymclass\s+"
+        r'\\ifnum\\@tempcnta<"([0-9A-Fa-f]+)\s+'
+        r"\\advance\\@tempcnta by 1\s+\\repeat"
     )
-    for m in loop_re.finditer(header):
-        lo = int(m.group(1), 16)
-        body = m.group("body")
-        m_route = re.search(r"\\XeTeXcharclass\s*\\@tempcnta\s*=\s*\\guidesymclass", body)
-        m_hi = re.search(r'\\ifnum\s*\\@tempcnta\s*<\s*"([0-9A-Fa-f]+)', body)
-        m_step = re.findall(r"\\advance\s*\\@tempcnta\s+by\s+(\S+)", body)
-        if not m_route or not m_hi:
-            errors.append(
-                f"docs/guide/tools/header.tex: charclass loop starting at 0x{lo:04X} does not match the pinned loop form"
-            )
-            continue
-        if m_step != ["1"]:
-            errors.append(
-                f"docs/guide/tools/header.tex: charclass loop starting at 0x{lo:04X} must advance \\@tempcnta by 1 (got {m_step or ['none']})"
-            )
-            continue
-        hi = int(m_hi.group(1), 16)
+    parsed = 0
+    for m in loop_re.finditer(code):
+        lo, hi = int(m.group(1), 16), int(m.group(2), 16)
         if lo > hi:
             errors.append(f"docs/guide/tools/header.tex: inverted charclass loop 0x{lo:04X}..0x{hi:04X}")
         intervals.append((lo, hi))
         parsed += 1
+    # The one non-symbol loop (interchar toks for every other class) is also
+    # pinned; any other \loop/\repeat in the file is unaccounted routing.
+    interchar_loop_re = re.compile(
+        r"\\@tempcnta=0\s+\\loop\s+"
+        r"\\ifnum\\@tempcnta<\\guidesymclass\s+"
+        r"\\XeTeXinterchartoks\s+\\@tempcnta\s+\\guidesymclass\s*=\s*\{\\gsymstart\}\s+"
+        r"\\XeTeXinterchartoks\s+\\guidesymclass\s+\\@tempcnta\s*=\s*\{\\gsymend\}\s+"
+        r"\\advance\\@tempcnta by 1\s+\\repeat"
+    )
+    interchar_loops = len(interchar_loop_re.findall(code))
+    if interchar_loops != 1:
+        errors.append(
+            f"docs/guide/tools/header.tex: pinned interchar-toks loop must occur exactly once (found {interchar_loops})"
+        )
+    residue = interchar_loop_re.sub(" ", loop_re.sub(" ", code))
+    if "\\loop" in residue or "\\repeat" in residue:
+        errors.append(
+            "docs/guide/tools/header.tex: every \\loop must match the pinned canonical charclass/interchar form "
+            "(loop-body reassignment or extra loop would diverge symbol routing)"
+        )
+    if re.search(r"\\advance\s*\\@tempcnta", residue):
+        errors.append("docs/guide/tools/header.tex: \\advance\\@tempcnta outside the pinned loops is forbidden")
+    stray_assigns = re.findall(r"\\@tempcnta\s*=\s*\S+", residue)
+    if stray_assigns:
+        errors.append(
+            f"docs/guide/tools/header.tex: \\ @tempcnta assignments outside the pinned loops are forbidden: {stray_assigns}"
+            .replace("\\ @", "\\@")
+        )
 
-    for m in re.finditer(r'\\XeTeXcharclass\s*"?([0-9A-Fa-f]+)\s*=\s*\\guidesymclass', header):
+    for m in re.finditer(r'\\XeTeXcharclass\s*"?([0-9A-Fa-f]+)\s*=\s*\\guidesymclass', code):
         cp = int(m.group(1), 16)
         intervals.append((cp, cp))
         parsed += 1
 
-    # Every \XeTeXcharclass occurrence must be accounted for: a spaced or
-    # otherwise unparsed form (valid TeX) must not silently diverge routing.
-    occurrences = header.count("\\XeTeXcharclass")
+    # Every routing token must be accounted for: a spaced or otherwise
+    # unparsed form (valid TeX) must not silently diverge routing.
+    occurrences = code.count("\\XeTeXcharclass")
     if occurrences != parsed:
         errors.append(
             f"docs/guide/tools/header.tex: {occurrences} \\XeTeXcharclass occurrences but only {parsed} parse into the parity set"
+        )
+    if code.count("\\newXeTeXintercharclass") != 1:
+        errors.append("docs/guide/tools/header.tex: \\newXeTeXintercharclass\\guidesymclass must be declared exactly once")
+    if code.count("\\XeTeXinterchartoks") != 4:
+        errors.append(
+            "docs/guide/tools/header.tex: \\XeTeXinterchartoks must occur exactly 4 times "
+            "(pinned loop pair + class-4095 pair)"
+        )
+    # \guidesymclass mentions: declaration(1) + charclass assignments(parsed)
+    # + interchar guard(1) + interchartoks lines(4). Anything else (\let,
+    # extra interchartoks, redefinition) is unaccounted routing.
+    symclass_mentions = code.count("\\guidesymclass")
+    if symclass_mentions != parsed + 6:
+        errors.append(
+            f"docs/guide/tools/header.tex: {symclass_mentions} \\guidesymclass mentions but only "
+            f"{parsed + 6} are accounted for by the pinned declaration/loops/interchartoks"
         )
     if not intervals:
         errors.append("docs/guide/tools/header.tex: found 0 `\\guidesymclass` character mappings")
@@ -892,43 +995,136 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             + ")"
         )
 
-    forbidden = [
-        (r"--branch(?:=|\s)", "unpinned `--branch` reference forbidden (use pinned 40-hex SHA)"),
-        (r"git\s+clone\s+(?:[^\n]*\s)?-b(?:=|\s)", "unpinned `git clone -b` forbidden"),
-        (r"--rev\s+(?!\"\$\{KLAW_LEAN4_REV\}\")", "--rev must be exactly \"${KLAW_LEAN4_REV}\""),
-        (r"fetch[^\n]*\borigin\s+(?!\"\$\{rev\}\")", "fetch must target only \"${rev}\" (no branch fetch)"),
-        (r"\|\|[^\n]*git\s+clone", "silent `|| git clone` branch fallback forbidden"),
-        (r"--skip-self-test", "CI must not pass --skip-self-test"),
-    ]
-    for pat, msg in forbidden:
-        if re.search(pat, wf):
-            errors.append(f".github/workflows/guide-pdf.yml: {msg}")
-    # Every `cargo install` must carry the pinned --rev: a second unpinned install
-    # step would otherwise fetch the moving default branch (INV-08).
-    for line in wf.splitlines():
-        if "cargo install" in line and '--rev "${KLAW_LEAN4_REV}"' not in line:
+    # Sibling-loop variables are single-assignment from the pinned spec list:
+    # `spec`/`repo`/`dest` reassignment before fetch would otherwise bypass
+    # the wiring checks above (the runtime HEAD==rev check is only a backstop).
+    if len(re.findall(r"(?<![A-Za-z0-9_])spec\s*=(?!=)", wf)) != 0:
+        errors.append(".github/workflows/guide-pdf.yml: `spec` must not be reassigned (only `for spec in` the pinned list)")
+    if wf.count('"klaw-') != 4:
+        errors.append(".github/workflows/guide-pdf.yml: sibling spec list must contain exactly the 4 pinned specs")
+    for var, expected_line in (
+        ("repo", 'repo="${spec%%:*}"'),
+        ("dest", 'dest="/tmp/klaw-siblings/${repo}"'),
+    ):
+        assign_lines = [
+            line.strip() for line in wf.splitlines() if re.search(rf"(?<![A-Za-z0-9_]){var}\s*=(?!=)", line)
+        ]
+        if assign_lines != [expected_line]:
             errors.append(
-                '.github/workflows/guide-pdf.yml: every `cargo install` must pin --rev "${KLAW_LEAN4_REV}"'
+                f".github/workflows/guide-pdf.yml: `{var}` may only be assigned once as {expected_line} "
+                f"(found {assign_lines})"
             )
-    for m in re.finditer(r"git\s+clone\s+([^\n]*)", wf):
-        if "--local" not in m.group(1):
-            errors.append(".github/workflows/guide-pdf.yml: only `git clone --local` of this repo is allowed")
-    for m in re.finditer(r"checkout\s+([^\n]*)", wf):
-        if "--detach" not in m.group(1):
-            errors.append(".github/workflows/guide-pdf.yml: checkout must use --detach with a pinned SHA")
-    # Actions pinned by full SHA, not moving tags, across every workflow file (INV-08).
+
+    # Command-level pinning across EVERY workflow file (and local composite
+    # actions). Text is normalized first -- comments stripped, shell line
+    # continuations folded, quotes removed -- so `cargo \\` + newline +
+    # `install`, `cargo +stable install`, `'cargo' install`, `git -C dir
+    # clone`, quoted YAML keys (`- "uses": ...`), and `uses : ...` cannot
+    # slip past line-shaped checks (INV-08/INV-03).
     wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
     if not wf_files:
         errors.append(".github/workflows: no workflow files found (action pinning gate cannot run)")
-    for path in wf_files:
-        rel = f".github/workflows/{path.name}"
-        text = _strip_yaml_comments(path.read_text(encoding="utf-8"))
-        for m in re.finditer(r"uses:\s*(\S+)", text):
-            ref = m.group(1).strip("\"'")
+
+    def normalize_cmd_text(text: str) -> str:
+        text = _strip_yaml_comments(text)
+        text = re.sub(r"\\\n\s*", " ", text)  # fold shell line continuations
+        return text.replace('"', "").replace("'", "")
+
+    def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
+        for m in re.finditer(r"(?:^|[{,\s-])uses\s*:\s*(\S+)", text, flags=re.MULTILINE):
+            ref = m.group(1).rstrip(",}]")
             if ref.startswith("./"):
-                continue  # local composite action inside this repository
+                # Local composite action: allowed only inside .github/actions
+                # and only when its own `uses:` are SHA-pinned recursively.
+                local_rel = ref[2:].rstrip("/")
+                if not local_rel.startswith(".github/actions/") or ".." in local_rel.split("/"):
+                    errors.append(f"{rel}: local action `{ref}` must live under .github/actions/")
+                    continue
+                if local_rel in seen_local:
+                    errors.append(f"{rel}: local action `{ref}` recurses")
+                    continue
+                action_file = next(
+                    (root / local_rel / name for name in ("action.yml", "action.yaml")
+                     if (root / local_rel / name).is_file()),
+                    None,
+                )
+                if action_file is None:
+                    errors.append(f"{rel}: local action `{ref}` has no action.yml/action.yaml")
+                    continue
+                check_uses(
+                    normalize_cmd_text(action_file.read_text(encoding="utf-8")),
+                    f"{local_rel}/{action_file.name}",
+                    seen_local | {local_rel},
+                )
+                continue
             if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                 errors.append(f"{rel}: action `{ref}` must be pinned to a 40-char commit SHA")
+
+    for path in wf_files:
+        rel = f".github/workflows/{path.name}"
+        raw = path.read_text(encoding="utf-8")
+        text = normalize_cmd_text(raw)
+        if "--skip-self-test" in text:
+            errors.append(f"{rel}: CI must not pass --skip-self-test")
+        if path.name != "guide-pdf.yml" and re.search(r"KLAW_(?:LEAN4|INGEST|PARSER|VERIFY)_REV", text):
+            errors.append(f"{rel}: pinned KLAW_*_REV variables may only be defined/used in guide-pdf.yml")
+        check_uses(text, rel, frozenset())
+        # Obfuscated/indirect command execution defeats any pinning gate.
+        for pat, label in (
+            (r"(?<![A-Za-z0-9_])eval(?![A-Za-z0-9_])", "eval"),
+            (r"\b(?:bash|sh|zsh)\s+-c\b", "shell -c"),
+            (r"(?<![A-Za-z0-9_])base64(?![A-Za-z0-9_])", "base64"),
+            (r"(?<![A-Za-z0-9_])(?:curl|wget)(?![A-Za-z0-9_])", "curl/wget download"),
+            (r"\bgh\s+repo\s+clone\b", "gh repo clone"),
+            (r"(?:^|[;|&]\s*|run:\s*)(?:sudo\s+)?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?\s+(?:install|clone|fetch)\b", "variable-command install/clone/fetch"),
+            (r"\b(?:pip|pipx)\s+install\b", "pip install"),
+            (r"\bnpm\s+(?:install|i|add)\b", "npm install (use npm ci)"),
+            (r"\b(?:yarn|pnpm)\s+add\b", "yarn/pnpm add"),
+            (r"\bgo\s+install\b", "go install"),
+        ):
+            if re.search(pat, text):
+                errors.append(f"{rel}: {label} is forbidden in workflows (unpinned code fetch, INV-08)")
+        # Every cargo install (any workflow, any toolchain selector) must pin
+        # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
+        # are moving references.
+        for m in re.finditer(r"(?<![A-Za-z0-9_])cargo\s+(?:\+\S+\s+)?install\b([^\n;|&]*)", text):
+            args = m.group(1)
+            rev_m = re.search(r"--rev(?:=|\s+)(\S+)", args)
+            if "--branch" in args or "--tag" in args or not rev_m or not (
+                rev_m.group(1) == "${KLAW_LEAN4_REV}" or FULL_SHA_RE.fullmatch(rev_m.group(1))
+            ):
+                errors.append(
+                    f"{rel}: every `cargo install` must pin --rev to a 40-char commit SHA "
+                    f"(or ${{KLAW_LEAN4_REV}} in guide-pdf.yml); got `cargo install{args.strip()}`"
+                )
+        if re.search(r"--branch(?:=|\s)", text):
+            errors.append(f"{rel}: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
+        # git fetch/clone/pull/checkout in any form (-C/-c/--git-dir prefixes
+        # included): only the pinned sibling fetch, the local clone of this
+        # repo, and detached checkouts are allowed.
+        git_re = re.compile(
+            r"(?<![A-Za-z0-9_])git\s+((?:-C\s+\S+\s+|-c\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+)*)"
+            r"(clone|fetch|pull|checkout|switch|submodule|remote)\b([^\n;|&]*)"
+        )
+        for m in git_re.finditer(text):
+            sub, args = m.group(2), m.group(3).strip()
+            if sub == "clone":
+                if "--local" not in args or re.search(r"https?://|git@|\.git\b", args):
+                    errors.append(f"{rel}: only `git clone --local` of this repo is allowed (got `git clone {args}`)")
+            elif sub == "fetch":
+                if args != "origin ${rev}" and not re.fullmatch(r"--depth\s+1\s+origin\s+\$\{rev\}", args):
+                    errors.append(
+                        f"{rel}: fetch must target only the pinned sibling revision "
+                        f'(`fetch --depth 1 origin "${{rev}}"`; got `git fetch {args}`)'
+                    )
+            elif sub == "checkout":
+                if "--detach" not in args:
+                    errors.append(f"{rel}: checkout must use --detach with a pinned SHA (got `git checkout {args}`)")
+            elif sub == "remote":
+                if args != "add origin https://github.com/klaw-lean4/${repo}.git":
+                    errors.append(f"{rel}: only the pinned sibling `remote add origin` form is allowed (got `git remote {args}`)")
+            else:
+                errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -1384,19 +1580,24 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         )
         errs, _, _ = check_guide_tree(td, write=True, quiet=True, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2)
         if errs:
-            failures.append(f"self-test baseline `--write` failed: {errs}")
+            failures.extend(f"self-test baseline `--write` failed: {e}" for e in errs)
 
     with tempfile.TemporaryDirectory() as base_str:
         base = pathlib.Path(base_str)
 
-        # Positive baseline
+        # Positive baseline. If seeding/baseline fails, the real tree already
+        # violates a gate: report those errors directly and stop, instead of
+        # running negative cases on a broken fixture and dying with a
+        # traceback (e.g. missing index.json) that hides the FAIL list.
         pos_dir = base / "pos"
         seed_fixture(pos_dir)
+        if failures:
+            return failures
         pos_errs, _, _ = check_guide_tree(
             pos_dir, write=False, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2
         )
         if pos_errs:
-            failures.append(f"self-test positive baseline failed: {pos_errs}")
+            return [f"self-test positive baseline failed: {e}" for e in pos_errs]
 
         def expect_fail(case_name: str, mutate_fn: Any, expect: str, min_pairs: int = 2) -> None:
             case_dir = base / case_name
@@ -1540,7 +1741,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         expect_fail(
             "neg_wf_literal_rev",
             wf_mutate('--rev "${KLAW_LEAN4_REV}"', "--rev main"),
-            "--rev must be exactly",
+            "every `cargo install` must pin --rev",
         )
         expect_fail(
             "neg_wf_action_tag",
@@ -1573,7 +1774,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                          "if SYM_SINGLE[cp] or cp == 9731 then return true end"),
                 encoding="utf-8",
             ),
-            "ad-hoc",
+            "pinned canonical form",
         )
         # 13b. Round-2 gate bypasses: env override, rev reassignment, cross-workflow
         # action tags, Lua helper/mutation, and TeX loop step.
@@ -1633,7 +1834,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 ),
                 encoding="utf-8",
             ),
-            "outside the SYM_SINGLE/SYM_RANGES allowlist",
+            "pinned canonical form",
         )
         expect_fail(
             "neg_lua_table_mutation",
@@ -1646,7 +1847,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 ),
                 encoding="utf-8",
             ),
-            "must be declared once and never mutated",
+            "no alias/metatable/mutation",
         )
         expect_fail(
             "neg_tex_loop_step",
@@ -1659,8 +1860,149 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 ),
                 encoding="utf-8",
             ),
-            "must advance \\@tempcnta by 1",
+            "pinned canonical charclass",
         )
+        # 13c. Round-3 gate bypasses: folded/toolchain cargo, git -C/URL
+        # fetch, quoted uses, local composite actions, Lua alias/metatable/
+        # helper-semantics, TeX loop-body reassignment, spec reassignment.
+        def wf_append(text: str, fname: str = "guide-pdf.yml") -> Any:
+            def fn(d: pathlib.Path) -> None:
+                pth = d / ".github/workflows" / fname
+                existing = pth.read_text(encoding="utf-8") if pth.is_file() else "name: fixture\njobs:\n  check:\n    steps:\n"
+                pth.write_text(existing + text, encoding="utf-8")
+            return fn
+
+        expect_fail(
+            "neg_wf_cargo_continuation",
+            wf_append(
+                "      - name: Extra install\n"
+                "        run: |\n"
+                "          cargo \\\n"
+                "            install --git https://github.com/klaw-lean4/klaw-lean4 klaw-tools --locked\n"
+            ),
+            "every `cargo install` must pin --rev",
+        )
+        expect_fail(
+            "neg_wf_cargo_toolchain",
+            wf_append(
+                "      - name: Extra install\n"
+                "        run: cargo +stable install --git https://github.com/klaw-lean4/klaw-lean4 klaw-tools --locked\n"
+            ),
+            "every `cargo install` must pin --rev",
+        )
+        expect_fail(
+            "neg_wf_ci_cargo_unpinned",
+            wf_append(
+                "      - name: Extra install\n"
+                "        run: cargo install --git https://github.com/klaw-lean4/klaw-lean4 klaw-tools --locked\n",
+                fname="ci.yml",
+            ),
+            "every `cargo install` must pin --rev",
+        )
+        expect_fail(
+            "neg_wf_git_c_clone",
+            wf_append(
+                "      - name: Extra clone\n"
+                "        run: git -C /tmp clone https://github.com/klaw-lean4/klaw-lean4\n"
+            ),
+            "only `git clone --local`",
+        )
+        expect_fail(
+            "neg_wf_url_fetch",
+            wf_append(
+                "      - name: Extra fetch\n"
+                "        run: |\n"
+                "          git -C /tmp/x fetch --depth 1 https://github.com/klaw-lean4/klaw-lean4 main\n"
+                "          git -C /tmp/x checkout --detach FETCH_HEAD\n"
+            ),
+            "fetch must target only the pinned sibling revision",
+        )
+        expect_fail(
+            "neg_wf_quoted_uses",
+            wf_append('      - "uses": actions/checkout@v4\n'),
+            "must be pinned to a 40-char commit SHA",
+        )
+        expect_fail(
+            "neg_wf_spaced_uses",
+            wf_append("      - uses : actions/checkout@v4\n"),
+            "must be pinned to a 40-char commit SHA",
+        )
+
+        def add_local_composite(d: pathlib.Path) -> None:
+            act = d / ".github/actions/probe"
+            act.mkdir(parents=True, exist_ok=True)
+            (act / "action.yml").write_text(
+                "name: probe\nruns:\n  using: composite\n  steps:\n    - uses: actions/checkout@v4\n",
+                encoding="utf-8",
+            )
+            pth = d / ".github/workflows/guide-pdf.yml"
+            pth.write_text(
+                pth.read_text(encoding="utf-8") + "      - uses: ./.github/actions/probe\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "neg_wf_local_composite_tag",
+            add_local_composite,
+            "must be pinned to a 40-char commit SHA",
+        )
+        expect_fail(
+            "neg_wf_spec_reassign",
+            wf_mutate(
+                '            repo="${spec%%:*}"\n',
+                '            spec="klaw-lean4:main"\n'
+                '            repo="${spec%%:*}"\n',
+            ),
+            "`spec` must not be reassigned",
+        )
+        expect_fail(
+            "neg_lua_alias",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua").read_text(encoding="utf-8").replace(
+                    "local function is_sym(cp)\n",
+                    "local S = SYM_SINGLE\nS[0x2603] = true\nlocal function is_sym(cp)\n",
+                ),
+                encoding="utf-8",
+            ),
+            "no alias/metatable/mutation",
+        )
+        expect_fail(
+            "neg_lua_metatable",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua").read_text(encoding="utf-8").replace(
+                    "local function is_sym(cp)\n",
+                    "setmetatable(SYM_SINGLE, { __index = function(_, k) return k == 0x2603 end })\n"
+                    "local function is_sym(cp)\n",
+                ),
+                encoding="utf-8",
+            ),
+            "setmetatable",
+        )
+        expect_fail(
+            "neg_lua_helper_semantics",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua").read_text(encoding="utf-8")
+                .replace("return (cp >= 0x0300", "return cp == 0x2603 or (cp >= 0x0300")
+                .replace(
+                    "if is_cjk_font(cp) or is_zero_width(cp) then return false end",
+                    "if is_zero_width(cp) then return true end\n  if is_cjk_font(cp) then return false end",
+                ),
+                encoding="utf-8",
+            ),
+            "pinned canonical form",
+        )
+        expect_fail(
+            "neg_tex_loop_reassign",
+            lambda d: (d / "docs/guide/tools/header.tex").write_text(
+                (d / "docs/guide/tools/header.tex").read_text(encoding="utf-8").replace(
+                    r'\@tempcnta="0370 \loop \XeTeXcharclass',
+                    r'\@tempcnta="0370 \loop \@tempcnta="2603 \XeTeXcharclass',
+                ),
+                encoding="utf-8",
+            ),
+            "pinned canonical charclass",
+        )
+
         # 14. MAINTAINING token line must not exempt other retired paths
         expect_fail(
             "neg_maint_token_line",
