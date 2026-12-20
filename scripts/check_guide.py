@@ -777,6 +777,30 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
             "`if/elseif is_sym(cp) then` predicates (no extra condition, alias, or extra call)"
         )
 
+    # Any `cp` comparison outside the pinned declarative helpers / `is_sym`
+    # body would be an alternate routing decision not mirrored in header.tex.
+    # Only the fixed non-routing comparisons are allowed (INV-03/INV-10).
+    helper_or_sym = re.sub(
+        r"local\s+function\s+(?:is_halfwidth_cjk|is_cjk_font|is_zero_width|is_wide_emoji|is_sym)\s*\(cp\).*?^end",
+        " ",
+        code,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    cmp_re = re.compile(
+        r"(?<![A-Za-z0-9_])cp\s*(?:==|~=|<=|>=|<|>)\s*[A-Za-z0-9_]+"
+        r"|[A-Za-z0-9_]+\s*(?:==|~=|<=|>=|<|>)\s*cp(?![A-Za-z0-9_])"
+    )
+    found_cmp = sorted(" ".join(m.group(0).split()) for m in cmp_re.finditer(helper_or_sym))
+    allowed_cmp = sorted(
+        ["cp == 9", "cp == 32", "cp == 92", "cp == 123", "cp == 125", "cp > 127"]
+    )
+    if found_cmp != allowed_cmp:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `cp` comparisons outside the pinned helpers/`is_sym` "
+            f"must stay the fixed non-routing set {allowed_cmp}; found {found_cmp} "
+            "(an extra comparison could route code points that header.tex does not)"
+        )
+
     # The exclusion helpers are declarative range disjunctions and must stay
     # disjoint from the symbol set: an overlapping helper range would make
     # Lua exclude a code point that header.tex routes to the symbol font.
@@ -1089,9 +1113,29 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])npx\s+(?:--yes|-y)\b", "npx --yes (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])uvx(?![A-Za-z0-9_])", "uvx (unpinned tool run)"),
             (r"(?<![A-Za-z0-9_])uv\s+tool\s+(?:run|install)\b", "uv tool run/install"),
+            (r"(?<![A-Za-z0-9_])rustup\s+toolchain\s+(?:install|add)\b", "rustup toolchain install/add (unpinned toolchain)"),
+            (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
         ):
             if re.search(pat, text):
                 errors.append(f"{rel}: {label} is forbidden in workflows (unpinned code fetch, INV-08)")
+        # `npx` may only invoke the lockfile-pinned `playwright` CLI; any other
+        # package (or `--package`) is fetched remotely at run time (INV-08).
+        for m in re.finditer(r"(?<![A-Za-z0-9_])npx\b([^\n;|&]*)", text):
+            npx_args = m.group(1).split()
+            if any(
+                a in ("-p", "--package") or a.startswith("--package=")
+                for a in npx_args
+            ):
+                errors.append(
+                    f"{rel}: npx --package is forbidden (unpinned remote package, INV-08); got `npx {m.group(1).strip()}`"
+                )
+                continue
+            pkg = next((a for a in npx_args if not a.startswith("-")), None)
+            if pkg is None or pkg != "playwright":
+                errors.append(
+                    f"{rel}: npx may only run the lockfile-pinned `playwright` CLI "
+                    f"(got `npx {m.group(1).strip()}`)"
+                )
         # Every cargo install (any workflow, any toolchain selector) must pin
         # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
         # are moving references.
@@ -1107,17 +1151,44 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 )
         if re.search(r"--branch(?:=|\s)", text):
             errors.append(f"{rel}: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
-        # git fetch/clone/checkout in any form (-C/-c/--git-dir prefixes
-        # included): only the pinned sibling fetch, the local clone of this
-        # repo, and detached checkouts of pinned targets are allowed. Other
+        # git commands are tokenized so global options (`--no-pager`, `-P`,
+        # `--work-tree=...`, `-C`, `-c`, ...) cannot hide the subcommand. Only an
+        # allowlisted set of global options is accepted; any other option is
+        # rejected. Clone/fetch/checkout/remote keep their pinned forms and other
         # ref-taking porcelain (reset/restore/merge/rebase/cherry-pick/worktree/
-        # stash/clean/apply/branch/tag) is forbidden outright.
-        git_re = re.compile(
-            r"(?<![A-Za-z0-9_])git\s+((?:-C\s+\S+\s+|-c\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+)*)"
-            r"(clone|fetch|pull|checkout|switch|submodule|remote|reset|restore|merge|rebase|cherry-pick|worktree|stash|clean|apply|branch|tag)\b([^\n;|&]*)"
-        )
-        for m in git_re.finditer(text):
-            sub, args = m.group(2), m.group(3).strip()
+        # stash/clean/apply/branch/tag/pull/switch/submodule) is forbidden.
+        git_value_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+        git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
+        for gm in re.finditer(r"(?<![A-Za-z0-9_.-])git\b", text):
+            rest = text[gm.end():]
+            seg = re.split(r"[\n;|&)]", rest, maxsplit=1)[0]
+            toks = seg.split()
+            idx = 0
+            bad_opt = None
+            while idx < len(toks):
+                t = toks[idx]
+                if not t.startswith("-"):
+                    break
+                if t in git_value_opts:
+                    idx += 2
+                    continue
+                if any(t.startswith(o + "=") for o in git_value_opts):
+                    idx += 1
+                    continue
+                if t in git_flag_opts:
+                    idx += 1
+                    continue
+                bad_opt = t
+                break
+            if bad_opt is not None:
+                errors.append(
+                    f"{rel}: git global option `{bad_opt}` is not allowed (unpinned code fetch, INV-08)"
+                )
+                continue
+            if idx >= len(toks):
+                continue
+            sub = toks[idx]
+            args = " ".join(toks[idx + 1:]).strip()
             if sub == "clone":
                 if "--local" not in args or re.search(r"https?://|git@|\.git\b", args):
                     errors.append(f"{rel}: only `git clone --local` of this repo is allowed (got `git clone {args}`)")
@@ -1128,13 +1199,13 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                         f'(`fetch --depth 1 origin "${{rev}}"`; got `git fetch {args}`)'
                     )
             elif sub == "checkout":
-                toks = args.split()
-                positional = [t for t in toks if not t.startswith("-")]
+                toks2 = args.split()
+                positional = [t for t in toks2 if not t.startswith("-")]
                 pinned_target = len(positional) == 1 and (
                     positional[0] in ("FETCH_HEAD", "${GITHUB_SHA}", "$GITHUB_SHA", "${rev}", "$rev")
                     or FULL_SHA_RE.fullmatch(positional[0]) is not None
                 )
-                if "--detach" not in toks or not pinned_target:
+                if "--detach" not in toks2 or not pinned_target:
                     errors.append(
                         f"{rel}: checkout must use --detach with a pinned SHA or pinned sibling "
                         f"revision (got `git checkout {args}`)"
@@ -1142,7 +1213,10 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             elif sub == "remote":
                 if args != "add origin https://github.com/klaw-lean4/${repo}.git":
                     errors.append(f"{rel}: only the pinned sibling `remote add origin` form is allowed (got `git remote {args}`)")
-            else:
+            elif sub in (
+                "pull", "switch", "submodule", "reset", "restore", "merge", "rebase",
+                "cherry-pick", "worktree", "stash", "clean", "apply", "branch", "tag",
+            ):
                 errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
 
     def _strip_quotes(v: str) -> str:
@@ -1205,62 +1279,106 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             out[_strip_quotes(k.strip())] = v.strip()
         return out
 
+    def _parse_block_with(lines: list[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for line in lines:
+            im = re.match(r"^\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*:\s*(.*)$", line)
+            if im:
+                out[im.group(1)] = im.group(2).strip()
+        return out
+
+    def _extract_step(uses_ref: str, item_lines: list[str]) -> tuple[str, dict[str, str]]:
+        """Extract (uses_ref, with_inputs) from one step item, independent of key order or
+        flow/block YAML style (INV-03/INV-08)."""
+        if not item_lines:
+            return uses_ref, {}
+        first = item_lines[0]
+        dash_col = len(first) - len(first.lstrip())
+        dm = re.match(r"^(\s*)-\s*(.*)$", first)
+        content = dm.group(2) if dm else first.strip()
+        if content.lstrip().startswith("{"):
+            # Flow mapping step: `- {uses: ..., with: {...}}`, possibly multi-line.
+            joined = " ".join([content.strip()] + [l.strip() for l in item_lines[1:]])
+            flow = parse_flow_mapping(joined)
+            ref = _strip_quotes(flow.get("uses", uses_ref))
+            with_raw = flow.get("with", "")
+            inputs = parse_flow_mapping(with_raw) if with_raw.strip().startswith("{") else {}
+            return ref, inputs
+        # Block mapping step: content of `- ` on the first line, following lines indented.
+        base = len(first) - len(first.lstrip()) + 2
+        entries: list[tuple[int, str]] = [(base, content)]
+        for ln in item_lines[1:]:
+            if not ln.strip():
+                continue
+            entries.append((len(ln) - len(ln.lstrip()), ln.strip()))
+        ref = uses_ref
+        inputs: dict[str, str] = {}
+        i = 0
+        while i < len(entries):
+            ind, text = entries[i]
+            if ind != base:
+                i += 1
+                continue
+            km = re.match(r"^['\"]?([A-Za-z0-9_-]+)['\"]?\s*:\s*(.*)$", text)
+            if not km:
+                i += 1
+                continue
+            key, rest = km.group(1), km.group(2).strip()
+            block: list[str] = []
+            j = i + 1
+            while j < len(entries) and entries[j][0] > base:
+                block.append(" " * entries[j][0] + entries[j][1])
+                j += 1
+            if key == "uses" and rest:
+                ref = _strip_quotes(rest)
+            elif key == "with":
+                if rest.startswith("{"):
+                    flow_text = rest
+                    k = 0
+                    while "}" not in flow_text and k < len(block):
+                        flow_text += " " + block[k].strip()
+                        k += 1
+                    inputs = parse_flow_mapping(flow_text)
+                else:
+                    inputs = _parse_block_with(block)
+            # `run:` blocks and other keys are skipped wholesale so a shell line
+            # like `echo "uses: x"` cannot be mistaken for a step key.
+            i = j
+        return ref, inputs
+
     def workflow_step_inputs(raw_text: str) -> list[tuple[str, dict[str, str]]]:
-        """Return (action_ref, with_inputs) for every `uses:` step that has a `with:` mapping."""
+        """Return (action_ref, with_inputs) for every step item that has `uses:`.
+
+        Steps are parsed as list items: `with:` before or after `uses:` and flow
+        mapping steps (`- {uses: ..., with: {...}}`) are all covered, including
+        inside local composite action files.
+        """
         lines = _strip_yaml_comments(raw_text).splitlines()
         steps: list[tuple[str, dict[str, str]]] = []
         n = len(lines)
         i = 0
         while i < n:
             line = lines[i]
-            m = re.match(r"^(\s*)(-\s+)?['\"]?uses['\"]?\s*:\s*['\"]?([^\s'\"]+)", line)
-            if not m:
+            dm = re.match(r"^(\s*)-\s+(.*)$", line)
+            if not dm:
                 i += 1
                 continue
-            indent = len(m.group(1))
-            uses_indent = indent + (len(m.group(2)) if m.group(2) else 0)
-            uses_ref = m.group(3)
-            block: list[str] = []
+            dash_indent = len(dm.group(1))
+            item_lines = [line]
             j = i + 1
             while j < n:
                 nxt = lines[j]
                 if nxt.strip():
                     ni = len(nxt) - len(nxt.lstrip())
-                    if ni < uses_indent or (ni == uses_indent and nxt.lstrip().startswith("- ")):
+                    if ni <= dash_indent:
                         break
-                block.append(nxt)
+                item_lines.append(nxt)
                 j += 1
-            inputs: dict[str, str] = {}
-            k = 0
-            while k < len(block):
-                wm = re.match(r"^(\s*)(-\s+)?['\"]?with['\"]?\s*:\s*(.*)$", block[k])
-                if not wm:
-                    k += 1
-                    continue
-                wind = len(wm.group(1))
-                rest = (wm.group(3) or "").strip()
-                if rest.startswith("{"):
-                    flow = rest
-                    kk = k + 1
-                    while "}" not in flow and kk < len(block):
-                        flow += " " + block[kk].strip()
-                        kk += 1
-                    inputs.update(parse_flow_mapping(flow))
-                    k = kk
-                    continue
-                kk = k + 1
-                while kk < len(block):
-                    bl = block[kk]
-                    if bl.strip() and (len(bl) - len(bl.lstrip())) <= wind:
-                        break
-                    if bl.strip():
-                        im = re.match(r"^\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*:\s*(.*)$", bl)
-                        if im:
-                            inputs[im.group(1)] = im.group(2).strip()
-                    kk += 1
-                k = kk
-            if inputs:
-                steps.append((uses_ref, inputs))
+            item_text = "\n".join(item_lines)
+            if re.search(r"(?:^|[{\s,])['\"]?uses['\"]?\s*:", item_text):
+                um = re.search(r"['\"]?uses['\"]?\s*:\s*['\"]?([^\s'\",}]+)", item_text)
+                uses_ref = um.group(1) if um else ""
+                steps.append(_extract_step(uses_ref, item_lines))
             i = j
         return steps
 
@@ -1275,12 +1393,19 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 errors.append(
                     f"{rel}: `uses: {uses_ref}` with.repository requires an explicitly pinned with.ref"
                 )
-            if "toolchain" in inputs and "setup-rust-toolchain" in uses_ref:
+            if "toolchain" in inputs and "toolchain" in uses_ref.lower():
                 tv = _strip_quotes(inputs["toolchain"])
                 if not re.fullmatch(r"\d+\.\d+\.\d+", tv):
                     errors.append(
                         f"{rel}: `uses: {uses_ref}` with.toolchain `{tv}` must pin an exact x.y.z "
                         "version (moving channel is forbidden)"
+                    )
+            if "node-version" in inputs and "setup-node" in uses_ref:
+                nv = _strip_quotes(inputs["node-version"])
+                if not re.fullmatch(r"\d+(?:\.\d+){0,2}", nv):
+                    errors.append(
+                        f"{rel}: `uses: {uses_ref}` with.node-version `{nv}` must pin an exact "
+                        "numeric version (moving version is forbidden)"
                     )
 
     def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
@@ -2315,6 +2440,112 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "neg_wf_uvx",
             wf_append("      - run: uvx some-tool\n", fname="ci.yml"),
             "uvx (unpinned tool run)",
+        )
+        # 17. Round-5 gate bypasses: step key order/flow steps, git global
+        # options, Lua cp comparisons outside is_sym, and remaining moving
+        # toolchain/package installation paths.
+        expect_fail(
+            "neg_wf_step_with_before_uses",
+            wf_append(
+                "      - with:\n"
+                "          repository: klaw-lean4/klaw-lean4\n"
+                "          ref: develop\n"
+                "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n",
+                fname="ci.yml",
+            ),
+            "with.ref `develop` must pin",
+        )
+        expect_fail(
+            "neg_wf_flow_step_ref",
+            wf_append(
+                "      - {uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262, "
+                "with: {repository: klaw-lean4/klaw-lean4, ref: develop}}\n",
+                fname="ci.yml",
+            ),
+            "with.ref `develop` must pin",
+        )
+        expect_fail(
+            "neg_wf_composite_with_before_uses",
+            lambda d: (
+                (d / ".github/actions/probe").mkdir(parents=True, exist_ok=True),
+                (d / ".github/actions/probe/action.yml").write_text(
+                    "name: probe\nruns:\n  using: composite\n  steps:\n"
+                    "    - with:\n"
+                    "        ref: develop\n"
+                    "      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n",
+                    encoding="utf-8",
+                ),
+                (d / ".github/workflows/guide-pdf.yml").write_text(
+                    (d / ".github/workflows/guide-pdf.yml").read_text(encoding="utf-8")
+                    + "      - uses: ./.github/actions/probe\n",
+                    encoding="utf-8",
+                ),
+            ),
+            "with.ref `develop` must pin",
+        )
+        expect_fail(
+            "neg_wf_git_no_pager_checkout",
+            wf_append("      - run: git --no-pager checkout --detach origin/develop\n", fname="ci.yml"),
+            "checkout must use --detach with a pinned SHA",
+        )
+        expect_fail(
+            "neg_wf_git_global_option_reset",
+            wf_append("      - run: git -P reset --hard origin/develop\n", fname="ci.yml"),
+            "`git reset` is forbidden",
+        )
+        expect_fail(
+            "neg_wf_git_unknown_global_option",
+            wf_append("      - run: git --no-such-option checkout origin/develop\n", fname="ci.yml"),
+            "git global option `--no-such-option` is not allowed",
+        )
+        expect_fail(
+            "neg_lua_cp_comparison_routing",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua")
+                .read_text(encoding="utf-8")
+                .replace(
+                    "    elseif is_sym(cp) then\n      c = \"sym\"",
+                    "    elseif cp == 9731 then\n      c = \"sym\"\n    elseif is_sym(cp) then\n      c = \"sym\"",
+                    1,
+                ),
+                encoding="utf-8",
+            ),
+            "`cp` comparisons outside the pinned helpers",
+        )
+        expect_fail(
+            "neg_wf_dtolnay_toolchain_stable",
+            wf_append(
+                "      - uses: dtolnay/rust-toolchain@11d5960a326750d5838078e36cf38b85af677262\n"
+                "        with:\n"
+                "          toolchain: stable\n",
+                fname="ci.yml",
+            ),
+            "with.toolchain `stable` must pin an exact x.y.z version",
+        )
+        expect_fail(
+            "neg_wf_npx_unpinned_package",
+            wf_append("      - run: npx some-pkg --flag\n", fname="ci.yml"),
+            "npx may only run the lockfile-pinned `playwright` CLI",
+        )
+        expect_fail(
+            "neg_wf_rustup_toolchain_stable",
+            wf_append("      - run: rustup toolchain install stable\n", fname="ci.yml"),
+            "rustup toolchain install/add",
+        )
+        expect_fail(
+            "neg_wf_setup_node_latest",
+            wf_append(
+                "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020\n"
+                "        with:\n"
+                "          node-version: latest\n",
+                fname="ci.yml",
+            ),
+            "with.node-version `latest` must pin an exact numeric version",
+        )
+        expect_fail(
+            "neg_wf_cargo_binstall",
+            wf_append("      - run: cargo binstall ripgrep\n", fname="ci.yml"),
+            "cargo binstall (unpinned binary install)",
         )
 
     return failures
