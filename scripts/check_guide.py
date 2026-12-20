@@ -18,9 +18,11 @@ Enforces:
    locked for byte compatibility with `klaw-lean4` `crates/klaw-tools/src/guide_check.rs`, INV-09).
 7. Exact 1:1 code-point interval parity between `docs/guide/tools/codeblock.lua` (`SYM_SINGLE` +
    `SYM_RANGES`) and `docs/guide/tools/header.tex` (`\\XeTeXcharclass`), pinned 40-hex commit SHAs
-   without moving branches or silent fallbacks in `.github/workflows/guide-pdf.yml` (INV-08),
-   built-in fixture-based positive/negative Markdown self-tests (INV-03/INV-10), and optional
-   `--test-pdf` positive/negative pandoc + XeLaTeX regression tests.
+   without moving branches or silent fallbacks in `.github/workflows/guide-pdf.yml` (single top-level
+   definition per `KLAW_*_REV`, no job/step env override, no `rev` reassignment, exact TeX loop step),
+   SHA-pinned actions across every workflow file (INV-08), built-in fixture-based positive/negative
+   Markdown self-tests (INV-03/INV-10), and optional `--test-pdf` positive/negative pandoc + XeLaTeX
+   regression tests.
 """
 
 from __future__ import annotations
@@ -131,11 +133,20 @@ def parse_frontmatter_text(text: str, rel: str, errors: list[str]) -> tuple[dict
             if cur_list_key is None:
                 errors.append(f"{rel}:{lineno}: list item outside list field")
                 continue
-            item = unquote_scalar(m_item.group(1))
+            item_raw = m_item.group(1).strip()
+            is_quoted_item = len(item_raw) >= 2 and (
+                (item_raw[0] == '"' and item_raw[-1] == '"')
+                or (item_raw[0] == "'" and item_raw[-1] == "'")
+            )
+            item = unquote_scalar(item_raw)
             if not item:
                 errors.append(f"{rel}:{lineno}: empty list item in {cur_list_key}")
                 continue
-            if item.startswith("#") or " #" in item:
+            # Mirror the scalar rule: a quoted item keeps `#` as literal content,
+            # while an unquoted ` #` is an inline YAML comment rejected by the subset.
+            if not is_quoted_item and (
+                item_raw.startswith("#") or re.search(r"[ \t]#(?:[ \t]|$)", item_raw) is not None
+            ):
                 errors.append(f"{rel}:{lineno}: inline YAML comments are not supported in frontmatter ({raw!r})")
                 continue
             fm[cur_list_key].append(item)
@@ -312,13 +323,12 @@ def check_markdown_body(
                 in_fence = False
             continue
 
-        if True:
-            for label, pat in RETIRED_PATTERNS:
-                for m in pat.finditer(raw):
-                    matched = m.group(0)
-                    if matched.endswith(".py") and (root / matched).is_file():
-                        continue
-                    errors.append(f"{rel}:{lineno}: {label} `{matched}`")
+        for label, pat in RETIRED_PATTERNS:
+            for m in pat.finditer(raw):
+                matched = m.group(0)
+                if matched.endswith(".py") and (root / matched).is_file():
+                    continue
+                errors.append(f"{rel}:{lineno}: {label} `{matched}`")
 
         for label, pat in OUTDATED_CORPUS_PATTERNS:
             if pat.search(raw):
@@ -617,6 +627,34 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
                 errors.append(f"docs/guide/tools/codeblock.lua: inverted SYM_RANGES entry 0x{lo:04X}..0x{hi:04X}")
             intervals.append((lo, hi))
 
+    # The tables must be declarative: a second declaration, element write, or
+    # table mutation after the declaration would add routed symbols the parity
+    # count never sees (INV-03/INV-10).
+    for tbl in ("SYM_SINGLE", "SYM_RANGES"):
+        decl_total = len(re.findall(rf"local\s+{tbl}\s*=\s*\{{", lua))
+        if decl_total != 1:
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared exactly once (found {decl_total})"
+            )
+        decl = re.search(rf"local\s+{tbl}\s*=\s*\{{", lua)
+        name_pos = lua.find(tbl, decl.start()) if decl else -1
+        for m_assign in re.finditer(rf"(?<![A-Za-z0-9_]){tbl}\s*(?:\[[^\]]*\])?\s*=(?!=)", lua):
+            if m_assign.start() != name_pos:
+                errors.append(
+                    f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared once and never mutated (write at offset {m_assign.start()})"
+                )
+        if re.search(rf"\b(?:table\.(?:insert|remove|move|sort)|rawset)\s*\(\s*{tbl}\b", lua):
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: `{tbl}` must be declared once and never mutated (table mutation call)"
+            )
+
+    is_sym_defs = len(re.findall(r"(?:local\s+)?function\s+is_sym\b", lua))
+    if is_sym_defs != 1:
+        errors.append(
+            f"docs/guide/tools/codeblock.lua: `is_sym` must be defined exactly once (found {is_sym_defs})"
+        )
+    if re.search(r"(?<![A-Za-z0-9_])is_sym\s*=(?!=)", lua):
+        errors.append("docs/guide/tools/codeblock.lua: `is_sym` must not be reassigned after its definition")
     m_fn = re.search(r"local\s+function\s+is_sym\s*\(cp\)(.*?)^end", lua, flags=re.DOTALL | re.MULTILINE)
     if not m_fn:
         errors.append("docs/guide/tools/codeblock.lua: missing `local function is_sym(cp)`")
@@ -627,11 +665,44 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
         if (
             "is_wide_emoji" in fn_body
             or "0x" in fn_body
-            or re.search(r"\bcp\s*(?:==|~=|<=|>=|<|>)\s*\d", fn_body)
-            or re.search(r"\d\s*(?:<=|>=|<|>)\s*cp\b", fn_body)
+            or re.search(r"\bcp\s*(?:==|~=|<=|>=|<|>)\s*\(*\s*\d", fn_body)
+            or re.search(r"\d\s*\)*\s*(?:<=|>=|<|>)\s*cp\b", fn_body)
         ):
             errors.append(
                 "docs/guide/tools/codeblock.lua: `is_sym(cp)` must delegate strictly to `SYM_SINGLE` and `SYM_RANGES` without extra ad-hoc ranges"
+            )
+        # The body may only reference the two tables and the allowlisted helpers:
+        # a helper such as `extra_sym(cp)` would hide an ad-hoc range from the
+        # literal/comparison checks above (INV-03/INV-10).
+        allowed_idents = {
+            "cp",
+            "SYM_SINGLE",
+            "SYM_RANGES",
+            "is_cjk_font",
+            "is_zero_width",
+            "i",
+            "r",
+            "if",
+            "then",
+            "return",
+            "true",
+            "false",
+            "for",
+            "do",
+            "local",
+            "end",
+            "and",
+            "or",
+            "not",
+            "nil",
+        }
+        unknown = sorted(
+            {t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", fn_body) if t not in allowed_idents}
+        )
+        if unknown:
+            errors.append(
+                "docs/guide/tools/codeblock.lua: `is_sym(cp)` references identifiers outside the SYM_SINGLE/SYM_RANGES allowlist: "
+                + ", ".join(unknown)
             )
 
     return normalize_intervals(intervals)
@@ -640,12 +711,26 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
 def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
     parsed = 0
-    for m in re.finditer(
-        r'\\@tempcnta\s*=\s*"([0-9A-Fa-f]+)\s*\\loop\s*\\XeTeXcharclass\s*\\@tempcnta\s*=\s*\\guidesymclass\s*\\ifnum\s*\\@tempcnta\s*<\s*"([0-9A-Fa-f]+)',
-        header,
-    ):
+    loop_re = re.compile(
+        r'\\@tempcnta\s*=\s*"([0-9A-Fa-f]+)\s*\\loop\b(?P<body>.*?)\\repeat', flags=re.DOTALL
+    )
+    for m in loop_re.finditer(header):
         lo = int(m.group(1), 16)
-        hi = int(m.group(2), 16)
+        body = m.group("body")
+        m_route = re.search(r"\\XeTeXcharclass\s*\\@tempcnta\s*=\s*\\guidesymclass", body)
+        m_hi = re.search(r'\\ifnum\s*\\@tempcnta\s*<\s*"([0-9A-Fa-f]+)', body)
+        m_step = re.findall(r"\\advance\s*\\@tempcnta\s+by\s+(\S+)", body)
+        if not m_route or not m_hi:
+            errors.append(
+                f"docs/guide/tools/header.tex: charclass loop starting at 0x{lo:04X} does not match the pinned loop form"
+            )
+            continue
+        if m_step != ["1"]:
+            errors.append(
+                f"docs/guide/tools/header.tex: charclass loop starting at 0x{lo:04X} must advance \\@tempcnta by 1 (got {m_step or ['none']})"
+            )
+            continue
+        hi = int(m_hi.group(1), 16)
         if lo > hi:
             errors.append(f"docs/guide/tools/header.tex: inverted charclass loop 0x{lo:04X}..0x{hi:04X}")
         intervals.append((lo, hi))
@@ -718,25 +803,66 @@ def check_pdf_tools_static(guide_dir: pathlib.Path, errors: list[str]) -> None:
         )
 
 
+def _strip_yaml_comments(text: str) -> str:
+    lines = []
+    for raw in text.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        lines.append(re.sub(r"\s+#.*$", "", raw))
+    return "\n".join(lines)
+
+
+def _definition_in_top_level_env(wf: str, var: str) -> bool:
+    """True when `var:` sits inside the workflow-level `env:` block (not job/step env)."""
+    lines = wf.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(rf"^(\s*){var}\s*:", line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        if indent == 0:
+            return False  # bare mapping key, not an env entry
+        for j in range(i - 1, -1, -1):
+            if not lines[j].strip():
+                continue
+            parent_indent = len(lines[j]) - len(lines[j].lstrip(" "))
+            if parent_indent < indent:
+                return parent_indent == 0 and lines[j].strip() == "env:"
+        return False
+    return False
+
+
 def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
-    wf_path = root / ".github" / "workflows" / "guide-pdf.yml"
+    wf_dir = root / ".github" / "workflows"
+    wf_path = wf_dir / "guide-pdf.yml"
     if not wf_path.is_file():
         # Missing workflow must fail, not silently skip the pinning gate (INV-03).
         errors.append(".github/workflows/guide-pdf.yml: missing (pinning gate cannot run)")
         return
     # Strip full-line and trailing YAML comments so mentioning a forbidden
     # form in a comment is not a false positive, and code cannot hide in one.
-    lines = []
-    for raw in wf_path.read_text(encoding="utf-8").splitlines():
-        if raw.lstrip().startswith("#"):
-            continue
-        lines.append(re.sub(r"\s+#.*$", "", raw))
-    wf = "\n".join(lines)
+    wf = _strip_yaml_comments(wf_path.read_text(encoding="utf-8"))
 
     rev_vars = ("KLAW_LEAN4_REV", "KLAW_INGEST_REV", "KLAW_PARSER_REV", "KLAW_VERIFY_REV")
     for var in rev_vars:
-        m = re.search(rf"^\s*{var}:\s*(\S+)\s*$", wf, flags=re.MULTILINE)
-        if not m or not FULL_SHA_RE.fullmatch(m.group(1).strip("\"'")):
+        # Every occurrence of a pinned variable must be the single top-level
+        # definition plus `${VAR}` references. Any job/step `env:` override or
+        # shell assignment adds an occurrence and is rejected (INV-08).
+        occurrences = len(re.findall(rf"(?<![A-Za-z0-9_]){var}(?![A-Za-z0-9_])", wf))
+        braced_refs = len(re.findall(rf"\$\{{{var}\}}", wf))
+        m = re.search(rf"^(\s*){var}\s*:\s*(\S+)\s*$", wf, flags=re.MULTILINE)
+        if not m:
+            errors.append(f".github/workflows/guide-pdf.yml: `{var}` must be pinned to a 40-char commit SHA")
+            continue
+        if occurrences != 1 + braced_refs:
+            errors.append(
+                f".github/workflows/guide-pdf.yml: `{var}` must be declared exactly once at top-level env and never redefined/assigned (found {occurrences} occurrences, {braced_refs} braced references)"
+            )
+        if not _definition_in_top_level_env(wf, var):
+            errors.append(
+                f".github/workflows/guide-pdf.yml: `{var}` must be declared at workflow top-level env, not job/step env"
+            )
+        if not FULL_SHA_RE.fullmatch(m.group(2).strip("\"'")):
             errors.append(f".github/workflows/guide-pdf.yml: `{var}` must be pinned to a 40-char commit SHA")
 
     # Pinned variables must actually be wired into every fetch/install site.
@@ -752,6 +878,20 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         if needle not in wf:
             errors.append(f".github/workflows/guide-pdf.yml: {msg}")
 
+    # The sibling loop variable must be derived from the spec exactly once:
+    # a stray `rev=main` before fetch would otherwise bypass the wiring check.
+    rev_assign_lines = [
+        line.strip()
+        for line in wf.splitlines()
+        if re.search(r"(?<![A-Za-z0-9_])rev\s*=(?!=)", line)
+    ]
+    if rev_assign_lines != ['rev="${spec#*:}"']:
+        errors.append(
+            '.github/workflows/guide-pdf.yml: `rev` may only be assigned once as rev="${spec#*:}" (found '
+            + repr(rev_assign_lines)
+            + ")"
+        )
+
     forbidden = [
         (r"--branch(?:=|\s)", "unpinned `--branch` reference forbidden (use pinned 40-hex SHA)"),
         (r"git\s+clone\s+(?:[^\n]*\s)?-b(?:=|\s)", "unpinned `git clone -b` forbidden"),
@@ -763,17 +903,32 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
     for pat, msg in forbidden:
         if re.search(pat, wf):
             errors.append(f".github/workflows/guide-pdf.yml: {msg}")
+    # Every `cargo install` must carry the pinned --rev: a second unpinned install
+    # step would otherwise fetch the moving default branch (INV-08).
+    for line in wf.splitlines():
+        if "cargo install" in line and '--rev "${KLAW_LEAN4_REV}"' not in line:
+            errors.append(
+                '.github/workflows/guide-pdf.yml: every `cargo install` must pin --rev "${KLAW_LEAN4_REV}"'
+            )
     for m in re.finditer(r"git\s+clone\s+([^\n]*)", wf):
         if "--local" not in m.group(1):
             errors.append(".github/workflows/guide-pdf.yml: only `git clone --local` of this repo is allowed")
     for m in re.finditer(r"checkout\s+([^\n]*)", wf):
         if "--detach" not in m.group(1):
             errors.append(".github/workflows/guide-pdf.yml: checkout must use --detach with a pinned SHA")
-    # Actions pinned by full SHA, not moving tags (INV-08).
-    for m in re.finditer(r"uses:\s*(\S+)", wf):
-        ref = m.group(1).strip("\"'")
-        if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
-            errors.append(f".github/workflows/guide-pdf.yml: action `{ref}` must be pinned to a 40-char commit SHA")
+    # Actions pinned by full SHA, not moving tags, across every workflow file (INV-08).
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
+    if not wf_files:
+        errors.append(".github/workflows: no workflow files found (action pinning gate cannot run)")
+    for path in wf_files:
+        rel = f".github/workflows/{path.name}"
+        text = _strip_yaml_comments(path.read_text(encoding="utf-8"))
+        for m in re.finditer(r"uses:\s*(\S+)", text):
+            ref = m.group(1).strip("\"'")
+            if ref.startswith("./"):
+                continue  # local composite action inside this repository
+            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                errors.append(f"{rel}: action `{ref}` must be pinned to a 40-char commit SHA")
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -1419,6 +1574,92 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 encoding="utf-8",
             ),
             "ad-hoc",
+        )
+        # 13b. Round-2 gate bypasses: env override, rev reassignment, cross-workflow
+        # action tags, Lua helper/mutation, and TeX loop step.
+        expect_fail(
+            "neg_wf_env_override",
+            wf_mutate(
+                "      - name: Install klaw-tools at pinned revision\n",
+                "      - name: Install klaw-tools at pinned revision\n"
+                "        env:\n"
+                "          KLAW_LEAN4_REV: main\n",
+            ),
+            "must be declared exactly once at top-level env",
+        )
+        expect_fail(
+            "neg_wf_rev_reassign",
+            wf_mutate(
+                '            repo="${spec%%:*}"\n',
+                "            rev=main\n"
+                '            repo="${spec%%:*}"\n',
+            ),
+            "`rev` may only be assigned once",
+        )
+
+        def add_ci_unpinned(d: pathlib.Path) -> None:
+            (d / ".github/workflows/ci.yml").write_text(
+                "name: CI\njobs:\n  check:\n    steps:\n      - uses: actions/checkout@v4\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "neg_wf_ci_action_tag",
+            add_ci_unpinned,
+            "must be pinned to a 40-char commit SHA",
+        )
+        expect_fail(
+            "neg_wf_unpinned_install",
+            wf_mutate(
+                "      - name: Check guide mechanical invariants and self-tests\n",
+                "      - name: Extra install\n"
+                "        run: cargo install --git https://github.com/klaw-lean4/klaw-lean4 klaw-tools --locked\n"
+                "      - name: Check guide mechanical invariants and self-tests\n",
+            ),
+            "every `cargo install` must pin --rev",
+        )
+        expect_fail(
+            "neg_lua_helper_sym",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua")
+                .read_text(encoding="utf-8")
+                .replace(
+                    "local function is_sym(cp)\n",
+                    "local function extra_sym(cp)\n  return cp == 9731\nend\n\nlocal function is_sym(cp)\n",
+                )
+                .replace(
+                    "if SYM_SINGLE[cp] then return true end",
+                    "if SYM_SINGLE[cp] or extra_sym(cp) then return true end",
+                ),
+                encoding="utf-8",
+            ),
+            "outside the SYM_SINGLE/SYM_RANGES allowlist",
+        )
+        expect_fail(
+            "neg_lua_table_mutation",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua")
+                .read_text(encoding="utf-8")
+                .replace(
+                    "local SYM_RANGES = {",
+                    "SYM_SINGLE[0x00A9] = true\nlocal SYM_RANGES = {",
+                ),
+                encoding="utf-8",
+            ),
+            "must be declared once and never mutated",
+        )
+        expect_fail(
+            "neg_tex_loop_step",
+            lambda d: (d / "docs/guide/tools/header.tex").write_text(
+                (d / "docs/guide/tools/header.tex")
+                .read_text(encoding="utf-8")
+                .replace(
+                    r'\ifnum\@tempcnta<"03FF \advance\@tempcnta by 1',
+                    r'\ifnum\@tempcnta<"03FF \advance\@tempcnta by 2',
+                ),
+                encoding="utf-8",
+            ),
+            "must advance \\@tempcnta by 1",
         )
         # 14. MAINTAINING token line must not exempt other retired paths
         expect_fail(
