@@ -2056,6 +2056,13 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])uv\s+tool\s+(?:run|install)\b", "uv tool run/install"),
             (r"(?<![A-Za-z0-9_])rustup\s+toolchain\s+(?:install|add)\b", "rustup toolchain install/add (unpinned toolchain)"),
             (r"(?<![A-Za-z0-9_])rustup\s+override\b", "rustup override (unpinned toolchain override)"),
+            (r"(?<![A-Za-z0-9_])rustup\s+run\b", "rustup run (unpinned toolchain execution)"),
+            (
+                r"(?<![A-Za-z0-9_.-])(?:volta|nvm|fnm|mise|asdf|proto)\s+(?:install|use|add|pin)\b",
+                "runtime version manager install/use (unpinned runtime fetch)",
+            ),
+            (r"(?<![A-Za-z0-9_.-])yarn\s+plugin\s+import\b", "yarn plugin import (unpinned plugin fetch)"),
+            (r"(?<![A-Za-z0-9_.-])(?:pnpm|yarn|npm)\s+self-update\b", "pnpm/yarn/npm self-update (moving self upgrade)"),
             (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
         ):
             if re.search(pat, text, flags=re.MULTILINE):
@@ -2156,9 +2163,13 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             r"cscript|wscript|osascript|gawk|mawk|nawk|awk|Rscript|tclsh|jimsh|"
             r"wish|expect|julia|groovysh|groovy|jbang|kotlin|kotlinc|scala-cli|"
             r"scala|jshell|clojure|clj|babashka|bb|guile|racket|mzscheme|gosh|"
-            r"scheme|chez|bigloo|janet|hy|csi|gsi|sbcl|clisp|elixir|iex|escript|"
+            r"scheme|chezscheme|chez|petite|bigloo|janet|hy|csi|gsi|sbcl|clisp|elixir|iex|escript|"
             r"erl|xonsh|nushell|nu|octave|matlab|swipl|ghci|ghc|runghc|runhaskell|scalac|"
-            r"ocaml|utop|idris|coqtop|maxima|wolframscript|rust-script|coursier|amm"
+            r"ocamlrun|ocaml|utop|idris|coqtop|maxima|wolframscript|rust-script|coursier|amm|"
+            r"sml|poly|mosml|fsharpi|fsharp|agda|dart|emacs|quickjs|duk|mujs|d8|jsc|"
+            r"ecl|ccl|abcl|newlisp|picolisp|gxi|gforth|gst|pike|haxe|rdmd|jruby|"
+            r"truffleruby|mruby|wasmtime|wasmer|wasm3|iwasm|mono|wine|kawa|sisc|"
+            r"stklos|sagittarius|sash|larceny|ikarus|vicare|ypsilon|mosh|gauche|chicken"
         )
         interp_token_re = re.compile(
             r"(?<![A-Za-z0-9_./\\-])"
@@ -2221,6 +2232,22 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (
                 r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*lean(?:\.exe)?\b[^\n;|&]*\s--run\b",
                 "lean --run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*odin(?:\.exe)?\s+run\b",
+                "odin run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*v(?:\.exe)?\s+run\b",
+                "v run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*(?:dmd|ldc2|gdc)(?:\.exe)?\b[^\n;|&]*\s-run\b",
+                "dmd/ldc2/gdc -run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*(?:nvim|vim|vi)(?:\.exe)?\b[^\n;|&]*\s(?:-l|-c|-S|--headless|-u\s*NONE)\b",
+                "vim/nvim script execution",
             ),
         )
         for runner_pat, runner_label in extra_exec_runner_pats:
@@ -2290,22 +2317,368 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
                     f"(moving channel is forbidden; got `rustup {sub}{' ' + rest if rest else ''}`)"
                 )
-        # `corepack prepare`/`corepack use` fetch a package manager at run
-        # time, so they may only pin an exact x.y.z version (`yarn@4.5.0`);
-        # moving tags (`yarn@stable`, `pnpm@latest`), major-only pins, and a
-        # bare manager name are forbidden (INV-08). `corepack enable` and the
-        # `corepack <manager> ...` proxy forms are covered by the manager
-        # patterns above (`corepack pnpm dlx`, `corepack pnpm i -g`, ...).
-        for m in re.finditer(r"(?<![A-Za-z0-9_.-])corepack\s+(prepare|use)\b([^\n;|&]*)", text):
+        # JS package-manager subcommands are tokenized so global options placed
+        # before the subcommand (`npm -g install`, `npm --yes exec`,
+        # `pnpm --dir web add`, `yarn --cwd web add`) cannot hide an unpinned
+        # install/exec/create/update from the patterns above (INV-08).
+        # Lockfile installs (`npm ci`, `pnpm install --frozen-lockfile`,
+        # `yarn install --immutable`) and `run` scripts stay allowed; every
+        # other fetch/upgrade subcommand is forbidden regardless of flag
+        # placement. `corepack <manager> ...` proxy forms are covered because
+        # the manager token itself is matched.
+        js_opts_with_arg = {
+            "--dir", "--cwd", "--prefix", "--workspace", "--filter", "-C", "-w",
+            "--registry", "--cache", "--userconfig", "--globalconfig",
+            "--loglevel", "--tag", "--otp",
+        }
+        js_banned_subs = {
+            "npm": {"install", "i", "add", "exec", "x", "create", "init",
+                    "update", "upgrade", "up"},
+            "yarn": {"add", "create", "init", "update", "upgrade", "up",
+                     "exec", "dlx", "global"},
+            "pnpm": {"add", "create", "init", "update", "upgrade", "up",
+                     "exec", "dlx", "global", "self-update"},
+        }
+        for m in re.finditer(r"(?<![A-Za-z0-9_./\\-])(npm|yarn|pnpm)(?:\.exe)?\b([^\n;|&]*)", text):
+            manager, rest = m.group(1), m.group(2)
+            toks = rest.split()
+            idx = 0
+            while idx < len(toks) and toks[idx].startswith("-"):
+                tok = toks[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                idx += 2 if tok in js_opts_with_arg else 1
+            if idx >= len(toks):
+                continue
+            sub = toks[idx]
+            if sub in js_banned_subs[manager]:
+                errors.append(
+                    f"{rel}: `{manager} {sub}` is forbidden in workflows "
+                    "(unpinned code fetch; use the lockfile install, INV-08)"
+                )
+            elif manager == "yarn" and sub == "set" and idx + 1 < len(toks) and toks[idx + 1] == "version":
+                ver_toks = [t for t in toks[idx + 2:] if not t.startswith("-")]
+                if len(ver_toks) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", ver_toks[0]):
+                    errors.append(
+                        f"{rel}: `yarn set version` must pin an exact x.y.z version "
+                        f"(moving tag is forbidden; got `yarn set version {' '.join(ver_toks)}`)"
+                    )
+            elif manager == "yarn" and sub == "plugin" and idx + 1 < len(toks) and toks[idx + 1] == "import":
+                errors.append(
+                    f"{rel}: `yarn plugin import` is forbidden in workflows "
+                    "(unpinned plugin fetch, INV-08)"
+                )
+            elif manager == "pnpm" and sub == "env" and idx + 1 < len(toks) and toks[idx + 1] in ("use", "add"):
+                env_sub = toks[idx + 1]
+                ver_toks = [t for t in toks[idx + 2:] if not t.startswith("-")]
+                if len(ver_toks) != 1 or not re.fullmatch(r"v?\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", ver_toks[0]):
+                    errors.append(
+                        f"{rel}: `pnpm env {env_sub}` must pin an exact x.y.z version "
+                        f"(moving tag is forbidden; got `pnpm env {env_sub} {' '.join(ver_toks)}`)"
+                    )
+        # `corepack prepare`/`use`/`install`/`pack` fetch a package manager at
+        # run time, so EVERY spec token must pin an exact x.y.z version
+        # (`yarn@4.5.0`); moving tags (`yarn@stable`, `pnpm@latest`),
+        # major-only pins, a bare manager name, and a second moving spec
+        # (`corepack prepare yarn@4.5.0 pnpm@stable`) are forbidden, as is
+        # `corepack up` (registry-latest upgrade) (INV-08). `corepack enable`
+        # and the `corepack <manager> ...` proxy forms are covered above.
+        for m in re.finditer(r"(?<![A-Za-z0-9_.-])corepack\s+(prepare|use|install|pack|up)\b([^\n;|&]*)", text):
             sub, rest = m.group(1), m.group(2).strip()
-            spec = next((a for a in rest.split() if not a.startswith("-")), None)
-            if spec is None or not re.fullmatch(
-                r"(?:yarn|pnpm|npm)@\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", spec
+            if sub == "up":
+                errors.append(
+                    f"{rel}: `corepack up` is forbidden in workflows "
+                    "(moving registry-latest upgrade, INV-08)"
+                )
+                continue
+            toks = rest.split()
+            specs: list[str] = []
+            idx = 0
+            while idx < len(toks):
+                tok = toks[idx]
+                if tok in ("-o", "--output", "--install-directory"):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                specs.append(tok)
+                idx += 1
+            if not specs or not all(
+                re.fullmatch(r"(?:yarn|pnpm|npm)@\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", spec)
+                for spec in specs
             ):
                 errors.append(
                     f"{rel}: `corepack {sub}` must pin an exact x.y.z package-manager version "
                     f"(moving tag is forbidden; got `corepack {sub}{' ' + rest if rest else ''}`)"
                 )
+        # Lead-command allowlist for every `run:` shell segment (INV-08).
+        # Enumerating interpreters/runners is whack-a-mole: any command that
+        # is not in the reviewed set below is rejected as a segment lead,
+        # whether it is a known interpreter (`chezscheme`, `sml`, `dart`),
+        # an unknown tool, a path-qualified local script (`./evil.sh`), or
+        # hidden behind a wrapper (`sudo`/`env`/`timeout`/`xargs`/...),
+        # a pipe, a group/subshell, or control keywords (`if`/`then`/`do`).
+        # Each allowed tool still has to pass its detailed pinning gate
+        # above (apt `pkg=version`, cargo `--rev` SHA, corepack/yarn/pnpm
+        # exact versions, docker digest, npx playwright, interpreter form).
+        # Adding a new workflow tool therefore requires reviewing it here.
+        allowed_lead_cmds = {
+            "echo", "printf", "test", "[", "[[", "true", "false", ":", "cd",
+            "set", "exit", "pwd", "mkdir", "rmdir", "cp", "mv", "rm", "ls",
+            "cat", "sha256sum", "touch", "ln", "chmod", "basename", "dirname",
+            "head", "tail", "wc", "grep", "sort", "uniq", "cut", "tr", "stat",
+            "readlink", "realpath", "cmp", "diff", "tee",
+            "git", "cargo", "rustup", "klaw-gov", "klaw-tools", "python3",
+            "npm", "npx", "yarn", "pnpm", "corepack",
+            "apt", "apt-get", "aptitude", "nala",
+            "docker", "podman", "nerdctl",
+        }
+        allowed_lead_paths = {"/opt/klaw/sbin/klaw-deploy"}
+        wrapper_opts_with_arg = {
+            "sudo": {"-u", "-g", "-h", "-p", "-C", "-T", "-U"},
+            "doas": {"-u", "-C"},
+            "env": {"-u", "--unset", "-C", "--chdir"},
+            "exec": {"-a"},
+            "time": {"-o", "--output", "-f", "--format"},
+            "timeout": {"-k", "--kill-after", "-s", "--signal"},
+            "nice": {"-n", "--adjustment"},
+            "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+            "xargs": {"-I", "-i", "-n", "--max-args", "-P", "--max-procs",
+                      "-d", "--delimiter", "-a", "--arg-file", "-E", "-e",
+                      "--eof", "-s", "--max-chars", "-L", "--max-lines",
+                      "--process-slot-var"},
+            "ionice": {"-c", "--class", "-n", "--data", "-p", "--pid"},
+            "taskset": {"-c", "--cpu-list", "-p", "--pid"},
+            "chrt": {"-p", "--pid"},
+            "flock": {"-w", "--timeout", "-E", "--conflict-exit-code"},
+            "nsenter": {"-t", "--target", "-S", "--setuid", "-G", "--setgid",
+                        "--wd"},
+            "unshare": {"--map-user", "--map-group", "--setuid", "--setgid",
+                        "--wd", "--mount-proc"},
+            "strace": {"-e", "-o", "-p", "-s", "-u", "-E", "-a", "-b", "-I"},
+            "ltrace": {"-e", "-o", "-p", "-s", "-u", "-l", "-x"},
+        }
+        wrapper_cmds = {
+            "sudo", "doas", "env", "command", "builtin", "exec", "nohup",
+            "setsid", "time", "timeout", "nice", "stdbuf", "xargs", "ionice",
+            "taskset", "chrt", "flock", "unshare", "nsenter", "chroot",
+            "strace", "ltrace",
+        }
+        # Wrappers whose first non-option token is not the command
+        # (duration, lock file, chroot dir, cpu mask, priority).
+        wrapper_drop_first_positional = {"timeout", "flock", "chroot", "taskset", "chrt"}
+
+        def extract_run_shell_texts(src: str) -> list[str]:
+            src_lines = src.splitlines()
+            shells: list[str] = []
+            i = 0
+            while i < len(src_lines):
+                line = src_lines[i]
+                inline = re.match(r"^(\s*)(?:-\s+)?run\s*:\s*(.*)$", line)
+                if inline and "{" not in line[: line.index("run")]:
+                    key_col = line.index("run", len(inline.group(1)))
+                    val = inline.group(2).strip()
+                    if re.fullmatch(r"[|>][+-]?\d*", val):
+                        block: list[str] = []
+                        i += 1
+                        content_indent: int | None = None
+                        while i < len(src_lines):
+                            ln = src_lines[i]
+                            if not ln.strip():
+                                block.append("")
+                                i += 1
+                                continue
+                            ind = len(ln) - len(ln.lstrip())
+                            if content_indent is None:
+                                if ind <= key_col:
+                                    break
+                                content_indent = ind
+                            if ind < content_indent:
+                                break
+                            block.append(ln[content_indent:])
+                            i += 1
+                        shells.append("\n".join(block))
+                        continue
+                    shell_lines = [val] if val else []
+                    i += 1
+                    # Plain/quoted scalar continuation (or a next-line scalar
+                    # value): deeper-indented lines still belong to `run:`.
+                    while i < len(src_lines):
+                        ln = src_lines[i]
+                        if not ln.strip():
+                            break
+                        ind = len(ln) - len(ln.lstrip())
+                        if ind <= key_col:
+                            break
+                        shell_lines.append(ln.strip())
+                        i += 1
+                    shells.append("\n".join(shell_lines))
+                    continue
+                if "{" in line:
+                    # Flow mapping (possibly multi-line): collect until the
+                    # braces balance, then pull every `run:` value out.
+                    joined = line
+                    depth = joined.count("{") - joined.count("}")
+                    while depth > 0 and i + 1 < len(src_lines):
+                        i += 1
+                        joined += " " + src_lines[i].strip()
+                        depth += src_lines[i].count("{") - src_lines[i].count("}")
+                    for fm in re.finditer(r"[{,]\s*run\s*:\s*", joined):
+                        rest = joined[fm.end():]
+                        fdepth = 0
+                        cut = len(rest)
+                        for j, ch in enumerate(rest):
+                            if ch in "{[":
+                                fdepth += 1
+                            elif ch in "}]":
+                                if fdepth == 0:
+                                    cut = j
+                                    break
+                                fdepth -= 1
+                            elif ch == "," and fdepth == 0:
+                                cut = j
+                                break
+                        shells.append(rest[:cut])
+                    i += 1
+                    continue
+                block_hdr = re.match(r"^(\s*)(?:-\s+)?.*:\s*[|>][+-]?\d*\s*$", line)
+                if block_hdr:
+                    # Non-`run:` block scalar (`path: |`, ...): its content
+                    # is data, never scanned for `run:` keys.
+                    hdr_col = len(block_hdr.group(1))
+                    i += 1
+                    content_indent = None
+                    while i < len(src_lines):
+                        ln = src_lines[i]
+                        if not ln.strip():
+                            i += 1
+                            continue
+                        ind = len(ln) - len(ln.lstrip())
+                        if content_indent is None:
+                            if ind <= hdr_col:
+                                break
+                            content_indent = ind
+                        if ind < content_indent:
+                            break
+                        i += 1
+                    continue
+                i += 1
+            return shells
+
+        def shell_segments(shell: str) -> list[str]:
+            # Drop heredoc bodies (data, not commands).
+            kept: list[str] = []
+            heredocs: list[str] = []
+            for ln in shell.splitlines():
+                if heredocs:
+                    if ln.strip() == heredocs[0]:
+                        heredocs.pop(0)
+                    continue
+                kept.append(ln)
+                for hm in re.finditer(r"(?<!<)<<-?\s*([A-Za-z_][A-Za-z0-9_]*)", ln):
+                    heredocs.append(hm.group(1))
+            body = "\n".join(kept)
+            body = re.sub(r"\$\{\{.*?\}\}", " GH_EXPR ", body, flags=re.DOTALL)
+            body = re.sub(r"\[\[.*?\]\]", " true ", body, flags=re.DOTALL)
+            body = re.sub(r"\(\([^)]*\)\)", " true ", body)
+            body = re.sub(r"\d*>&\d+|&>>?|>&\d+", " ", body)
+            return re.split(r"\n|&&|\|\||[;|&()]", body)
+
+        bad_leads: set[str] = set()
+
+        def check_shell_segment(seg: str) -> None:
+            toks = seg.split()
+            while toks:
+                tok = toks[0]
+                if tok.startswith("#"):
+                    return
+                if tok in ("then", "do", "else", "{", "}", "!", "if", "elif",
+                           "while", "until"):
+                    toks = toks[1:]
+                    continue
+                if tok in ("for", "case", "select", "done", "fi", "esac"):
+                    return
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok, flags=re.DOTALL):
+                    toks = toks[1:]
+                    continue
+                if re.fullmatch(r"[&!][A-Za-z0-9_/-]+", tok):
+                    # YAML anchor/tag on the `run:` value.
+                    toks = toks[1:]
+                    continue
+                if re.fullmatch(r"\d*(?:>>?|<<<?|>&|<&)", tok):
+                    toks = toks[2:]
+                    continue
+                if re.match(r"\d*(?:>>?|<<<?|>&|<&)\S", tok):
+                    toks = toks[1:]
+                    continue
+                if tok in wrapper_cmds:
+                    wrapper = tok
+                    toks = toks[1:]
+                    if wrapper == "env" and any(
+                        t == "-S" or t.startswith("--split-string") for t in toks
+                    ):
+                        bad_leads.add("env -S")
+                        return
+                    if wrapper == "flock" and any(
+                        t == "-c" or t.startswith("--command") for t in toks
+                    ):
+                        bad_leads.add("flock -c")
+                        return
+                    opts_with_arg = wrapper_opts_with_arg.get(wrapper, set())
+                    while toks and toks[0].startswith("-") and toks[0] != "-":
+                        opt = toks[0]
+                        toks = toks[1:]
+                        if opt == "--":
+                            break
+                        if opt in opts_with_arg and toks:
+                            toks = toks[1:]
+                    if wrapper == "env":
+                        while toks and re.fullmatch(
+                            r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[0], flags=re.DOTALL
+                        ):
+                            toks = toks[1:]
+                    if wrapper in wrapper_drop_first_positional and toks:
+                        # `timeout 5 cmd`, `flock lock cmd`, `chroot dir cmd`,
+                        # `taskset mask cmd`, `chrt prio cmd`; flag forms that
+                        # already carry the value (`taskset -c 0 cmd`,
+                        # `chrt -p pid`) leave the command in place, which
+                        # the allowlist then judges directly.
+                        if wrapper == "timeout" or not (
+                            toks[0] in allowed_lead_cmds
+                            or toks[0] in wrapper_cmds
+                            or toks[0] in allowed_lead_paths
+                        ):
+                            toks = toks[1:]
+                    if not toks:
+                        if wrapper == "xargs":
+                            return  # bare xargs runs echo
+                        bad_leads.add(wrapper)
+                        return
+                    continue
+                break
+            if not toks:
+                return
+            lead = toks[0].strip("(){};")
+            if not lead:
+                return
+            if lead in allowed_lead_cmds or lead in allowed_lead_paths:
+                return
+            if lead.startswith(("/bin/", "/usr/bin/")) and lead.rsplit("/", 1)[-1] in allowed_lead_cmds:
+                return
+            bad_leads.add(lead)
+
+        for shell_text in extract_run_shell_texts(text):
+            for segment in shell_segments(shell_text):
+                check_shell_segment(segment)
+        for lead in sorted(bad_leads):
+            errors.append(
+                f"{rel}: run command `{lead}` is not in the pinned allowlist "
+                "(only reviewed workflow commands may run; unlisted interpreters/runners/tools "
+                "are rejected regardless of invocation form, INV-08)"
+            )
+
         # Every cargo install (any workflow, any toolchain selector) must pin
         # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
         # are moving references.
@@ -2398,6 +2771,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             elif sub in (
                 "pull", "switch", "submodule", "reset", "restore", "merge", "rebase",
                 "cherry-pick", "worktree", "stash", "clean", "apply", "branch", "tag",
+                "ls-remote", "archive", "daemon",
             ):
                 errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
 
@@ -5500,6 +5874,93 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "inline interpreter execution",
             )
 
+        # 26. Round-14 gate bypasses (independent re-verification A/B on 771ece5):
+        # (a) corepack sibling/multi-spec forms (`install`/`pack`/`up`, second
+        #     moving spec), `yarn set version`/`yarn plugin import`,
+        #     `pnpm env use|add`/`pnpm self-update`, and flag-leading or
+        #     create/init/update JS-manager forms (`npm -g install`,
+        #     `pnpm --dir web add`, `npm create`, `yarn upgrade`),
+        # (b) compound/unlisted interpreters (`chezscheme`, `petite`, `sml`,
+        #     `ocamlrun`, `fsharpi`, `agda`, `dart run`, `emacs --script`,
+        #     `nvim -l`, `quickjs`, `ecl`, `gforth`, `rdmd`, `odin run`,
+        #     `v run`) and, fundamentally, any unlisted lead command behind
+        #     wrappers/pipes/flow/block forms (lead-command allowlist).
+        for r14_pkg_case, r14_pkg_cmd, r14_pkg_expect in (
+            ("corepack_install_global_stable", "corepack install --global yarn@stable", "corepack install"),
+            ("corepack_install_stable", "corepack install yarn@stable", "corepack install"),
+            ("corepack_pack_stable", "corepack pack yarn@stable", "corepack pack"),
+            ("corepack_prepare_second_moving", "corepack prepare yarn@4.5.0 pnpm@stable --activate", "corepack prepare"),
+            ("corepack_up", "corepack up", "corepack up"),
+            ("yarn_set_version_stable", "yarn set version stable", "yarn set version"),
+            ("yarn_set_version_latest", "yarn set version latest", "yarn set version"),
+            ("yarn_set_version_major", "yarn set version 4", "yarn set version"),
+            ("yarn_plugin_import", "yarn plugin import typescript", "yarn plugin import"),
+            ("pnpm_env_use_lts", "pnpm env use --global lts", "pnpm env use"),
+            ("pnpm_env_add_major", "pnpm env add --global 20", "pnpm env add"),
+            ("pnpm_self_update", "pnpm self-update", "pnpm self-update"),
+            ("npm_g_install", "npm -g install some-pkg", "npm install"),
+            ("npm_yes_exec", "npm --yes exec some-pkg", "npm exec"),
+            ("pnpm_dir_add", "pnpm --dir web add some-pkg", "pnpm add"),
+            ("yarn_cwd_add", "yarn --cwd web add some-pkg", "yarn add"),
+            ("npm_create", "npm create vite", "npm create"),
+            ("pnpm_create", "pnpm create vite", "pnpm create"),
+            ("yarn_create", "yarn create next-app", "yarn create"),
+            ("npm_update", "npm update", "npm update"),
+            ("yarn_upgrade", "yarn upgrade", "yarn upgrade"),
+            ("volta_install_lts", "volta install node@lts", "not in the pinned allowlist"),
+            ("rustup_run", "rustup run stable chezscheme evil.ss", "rustup run"),
+        ):
+            expect_fail(
+                f"neg_wf_r14_pkg_{r14_pkg_case}",
+                wf_append(f"      - run: {r14_pkg_cmd}\n", fname="ci.yml"),
+                r14_pkg_expect,
+            )
+        for r14_interp_case, r14_interp_cmd, r14_interp_expect in (
+            ("chezscheme", "chezscheme --script evil.ss", "inline interpreter execution"),
+            ("petite", "petite --script evil.ss", "inline interpreter execution"),
+            ("sml", "sml evil.sml", "inline interpreter execution"),
+            ("ocamlrun", "ocamlrun a.out", "inline interpreter execution"),
+            ("fsharpi", "fsharpi evil.fsx", "inline interpreter execution"),
+            ("agda_compile", "agda --compile evil.agda", "inline interpreter execution"),
+            ("dart_run", "dart run evil.dart", "inline interpreter execution"),
+            ("emacs_script", "emacs --script evil.el", "inline interpreter execution"),
+            ("nvim_l", "nvim -l evil.lua", "inline interpreter execution"),
+            ("quickjs", "quickjs evil.js", "inline interpreter execution"),
+            ("ecl", "ecl -load evil.lisp", "inline interpreter execution"),
+            ("gforth", "gforth -e '1 . bye'", "inline interpreter execution"),
+            ("rdmd", "rdmd evil.d", "inline interpreter execution"),
+            ("odin_run", "odin run .", "inline interpreter execution"),
+            ("v_run", "v run evil.v", "inline interpreter execution"),
+            ("unknown_lead", "frobnicate --run evil", "not in the pinned allowlist"),
+            ("unknown_lead_sudo", "sudo frobnicate evil", "not in the pinned allowlist"),
+            ("unknown_lead_pipe", "echo hi | frobnicate", "not in the pinned allowlist"),
+            ("unknown_lead_timeout", "timeout 5 frobnicate evil", "not in the pinned allowlist"),
+            ("unknown_lead_xargs", "xargs frobnicate < list.txt", "not in the pinned allowlist"),
+            ("unknown_lead_local_script", "./evil.sh", "not in the pinned allowlist"),
+            ("unknown_lead_jruby", "jruby -e 'puts 1'", "inline interpreter execution"),
+            ("unknown_lead_wasmtime", "wasmtime run evil.wasm", "inline interpreter execution"),
+        ):
+            expect_fail(
+                f"neg_wf_r14_interp_{r14_interp_case}",
+                wf_append(f"      - run: {r14_interp_cmd}\n", fname="ci.yml"),
+                r14_interp_expect,
+            )
+        expect_fail(
+            "neg_wf_r14_unknown_lead_flow_step",
+            wf_append("      - {run: frobnicate evil}\n", fname="ci.yml"),
+            "not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_r14_unknown_lead_block_step",
+            wf_append(
+                "      - run: |\n"
+                "          echo ok\n"
+                "          frobnicate evil\n",
+                fname="ci.yml",
+            ),
+            "not in the pinned allowlist",
+        )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -5660,11 +6121,11 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             ),
         )
         positive_control(
-            "pos_r12_echo_write_and_unrelated_tool_write",
+            "pos_r12_echo_write_and_allowlisted_tool_write",
             wf_append(
                 "      - run: |\n"
                 "          echo --write\n"
-                "          custom-formatter --write docs/guide/README.md\n",
+                "          sha256sum --write docs/guide/README.md\n",
                 fname="ci.yml",
             ),
         )
@@ -5683,7 +6144,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "pos_r12_double_backslash_literal_no_over_unescape",
             wf_append(
                 "      - run: |\n"
-                "          true || pn\\\\pm dlx some-pkg\n"
+                "          echo pn\\\\pm dlx some-pkg\n"
                 "          echo 'pn\\pm dlx'\n",
                 fname="ci.yml",
             ),
@@ -5706,6 +6167,40 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             wf_append(
                 '      - name: "ghci ocaml bb janet hy gosh matlab R4.3 mention"\n'
                 "        run: echo ok\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r14_corepack_yarn_pnpm_exact_versions",
+            wf_append(
+                "      - run: |\n"
+                "          corepack install --global yarn@4.5.0\n"
+                "          corepack pack yarn@4.5.0\n"
+                "          yarn set version 4.5.0\n"
+                "          pnpm env use --global 22.11.0\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r14_allowlisted_lead_commands",
+            wf_append(
+                "      - run: |\n"
+                "          printf ok\n"
+                "          mkdir -p out\n"
+                "          cp -a docs/guide/README.md out/\n"
+                "          sha256sum out/README.md\n"
+                "          test -s out/README.md\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r14_heredoc_body_is_data",
+            wf_append(
+                "      - run: |\n"
+                "          cat <<EOF\n"
+                "          frobnicate is only heredoc data here\n"
+                "          EOF\n"
+                "          echo done\n",
                 fname="ci.yml",
             ),
         )
