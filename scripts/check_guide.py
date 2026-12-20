@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from typing import Any
 
 LANGS = ("ko", "en")
@@ -630,6 +631,41 @@ def _strip_lua_comments_strings(lua: str) -> str:
     return "".join(out)
 
 
+def _strip_lua_comments(lua: str) -> str:
+    """Blank out Lua comments while keeping string literals intact, preserving offsets.
+
+    The structural routing whitelist needs the literal values in classification
+    lines (`c = "sym"`, `cls == "han"`), unlike `_strip_lua_comments_strings`
+    which blanks strings for occurrence accounting.
+    """
+    out = list(lua)
+    i, n = 0, len(lua)
+    while i < n:
+        if lua.startswith("--[[", i) or lua.startswith("[[", i):
+            start = i
+            i = lua.find("]]", i + 2)
+            i = n if i == -1 else i + 2
+            for j in range(start, i):
+                if out[j] != "\n":
+                    out[j] = " "
+        elif lua.startswith("--", i):
+            start = i
+            i = lua.find("\n", i)
+            i = n if i == -1 else i
+            for j in range(start, i):
+                if out[j] != "\n":
+                    out[j] = " "
+        elif lua[i] in "\"'":
+            quote = lua[i]
+            i += 1
+            while i < n and lua[i] != quote:
+                i += 2 if lua[i] == "\\" else 1
+            i = min(i + 1, n)
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _lua_helper_intervals(code: str, name: str, errors: list[str]) -> list[tuple[int, int]]:
     """Parse a classification helper as a pure disjunction of hex ranges.
 
@@ -777,62 +813,217 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
             "`if/elseif is_sym(cp) then` predicates (no extra condition, alias, or extra call)"
         )
 
-    # Any `cp` comparison outside the pinned declarative helpers / `is_sym`
-    # body would be an alternate routing decision not mirrored in header.tex.
-    # Only the fixed non-routing comparisons are allowed (INV-03/INV-10).
+    # Structural whitelist outside the pinned helpers / `is_sym` body
+    # (INV-03/INV-10). A `cp` comparison blacklist cannot see indirect routing
+    # (`(function(x) return x == 9731 end)(cp)`, `({[9731]=true})[cp]`,
+    # `(cp - 9731) == 0`), so every routing-relevant construct is pinned to the
+    # canonical whitelist instead:
+    #   1. exact top-level function inventory and total `function` count,
+    #   2. every `if`/`elseif` condition in the file,
+    #   3. every line using `cp` outside the helpers / `is_sym`,
+    #   4. every classification/routing line (`cls`, `c =`, `sym`/`han`),
+    #   5. exact `else` keyword count and helper/is_sym occurrence counts.
+    expected_funcs = [
+        ("is_halfwidth_cjk", "cp"),
+        ("is_cjk_font", "cp"),
+        ("is_zero_width", "cp"),
+        ("is_wide_emoji", "cp"),
+        ("is_sym", "cp"),
+        ("display_width", "cp"),
+        ("expand_tabs", "line"),
+        ("esc_verbatim_char", "cp"),
+        ("mono_runs", "s"),
+        ("wrap_line", "line"),
+        ("tex_escape", "cp"),
+        ("tex_escape_str", "s"),
+        ("render_codeblock", "el"),
+        ("render_code", "el"),
+        ("render_str", "el"),
+        ("has_non_ascii", "s"),
+        ("render_header", "el"),
+    ]
+    found_funcs = re.findall(r"^local function (\w+)\(([^)]*)\)", code, flags=re.MULTILINE)
+    if found_funcs != expected_funcs:
+        unexpected_funcs = [f for f in found_funcs if f not in expected_funcs]
+        missing_funcs = [f for f in expected_funcs if f not in found_funcs]
+        errors.append(
+            "docs/guide/tools/codeblock.lua: top-level functions must stay the pinned whitelist "
+            f"(unexpected {unexpected_funcs}, missing {missing_funcs})"
+        )
+    # 17 top-level definitions + 3 nested `flush()` + 1 `Code = function(c)`.
+    function_kw_count = len(re.findall(r"\bfunction\b", code))
+    if function_kw_count != 21:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `function` keyword may only appear in the pinned "
+            f"function whitelist (found {function_kw_count}, expected 21)"
+        )
+
+    stripped = _strip_lua_comments(lua)
+    expected_conditions = Counter(
+        {
+            "#badge_parts > 0": 1,
+            "#buf > 0": 1,
+            "#cur > 0": 2,
+            "SYM_SINGLE[cp]": 1,
+            'attrs.numberLines == "true" or attrs.numberLines == "yes" or attrs.numbers == "left"': 1,
+            "c ~= cls": 2,
+            'cls == "han"': 2,
+            'cls == "numberLines" or cls == "number-lines"': 1,
+            'cls == "sym"': 2,
+            "cp == 123": 1,
+            "cp == 125": 1,
+            "cp == 32": 1,
+            "cp == 9": 1,
+            "cp == 92": 1,
+            "cp > 127": 1,
+            "cp >= r[1] and cp <= r[2]": 1,
+            'el.identifier and el.identifier ~= ""': 1,
+            "has_non_ascii(c.text)": 1,
+            "is_cjk_font(cp)": 3,
+            "is_cjk_font(cp) or is_wide_emoji(cp)": 1,
+            "is_cjk_font(cp) or is_zero_width(cp)": 1,
+            "is_halfwidth_cjk(cp)": 1,
+            "is_sym(cp)": 5,
+            "is_zero_width(cp)": 1,
+            'lang_label and lang_label ~= ""': 1,
+            'line == ""': 1,
+            "long and BREAK_AFTER[cp]": 1,
+            'not FORMAT:match("latex")': 4,
+            "not has": 1,
+            "not lang_label and not IGNORED_LANG_CLASSES[cls]": 1,
+            'not line:find("\\t", 1, true)': 1,
+            "number_lines": 1,
+            'raw_text ~= ""': 1,
+            "start_from": 1,
+            'title and title ~= ""': 1,
+            "w + cw > WRAP and #cur > 0": 1,
+        }
+    )
+    found_conditions: Counter[str] = Counter()
+    for line in stripped.splitlines():
+        for cm in re.finditer(r"(?:^|[^\w])(?:else)?if\s+(.+?)\s+then\b", line):
+            found_conditions[" ".join(cm.group(1).split())] += 1
+    if found_conditions != expected_conditions:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `if`/`elseif` conditions must stay the pinned "
+            f"canonical whitelist (unexpected {dict(found_conditions - expected_conditions)}; "
+            f"missing {dict(expected_conditions - found_conditions)})"
+        )
+
     helper_or_sym = re.sub(
         r"local\s+function\s+(?:is_halfwidth_cjk|is_cjk_font|is_zero_width|is_wide_emoji|is_sym)\s*\(cp\).*?^end",
         " ",
-        code,
+        stripped,
         flags=re.DOTALL | re.MULTILINE,
     )
-    cmp_re = re.compile(
-        r"(?<![A-Za-z0-9_])cp\s*(?:==|~=|<=|>=|<|>)\s*[A-Za-z0-9_]+"
-        r"|[A-Za-z0-9_]+\s*(?:==|~=|<=|>=|<|>)\s*cp(?![A-Za-z0-9_])"
+    expected_cp_lines = Counter(
+        {
+            "buf[#buf + 1] = utf8.char(cp)": 1,
+            "col = col + display_width(cp)": 1,
+            "cps[#cps + 1] = cp": 1,
+            "cur[#cur + 1] = cp": 1,
+            "cur[#cur + 1] = esc_verbatim_char(cp)": 1,
+            "elseif is_sym(cp) then": 3,
+            "for _, cp in utf8.codes(el.text) do": 3,
+            "for _, cp in utf8.codes(line) do": 2,
+            "for _, cp in utf8.codes(s) do": 3,
+            "for i, cp in ipairs(cps) do": 1,
+            'if cp == 123 then return "\\\\glb{}" end': 1,
+            'if cp == 125 then return "\\\\grb{}" end': 1,
+            "if cp == 32 then": 1,
+            "if cp == 9 then": 1,
+            'if cp == 92 then return "\\\\gbs{}" end': 1,
+            "if cp > 127 then return true end": 1,
+            "if is_cjk_font(cp) or is_wide_emoji(cp) then return 2 end": 1,
+            "if is_cjk_font(cp) then": 3,
+            "if is_halfwidth_cjk(cp) then return 1 end": 1,
+            "if is_sym(cp) then": 1,
+            "if is_sym(cp) then has = true; break end": 1,
+            "if is_zero_width(cp) then return 0 end": 1,
+            "if long and BREAK_AFTER[cp] then": 1,
+            "local cw = display_width(cp)": 1,
+            "local function display_width(cp)": 1,
+            "local function esc_verbatim_char(cp)": 1,
+            "local function tex_escape(cp)": 1,
+            'out[#out + 1] = "\\\\gsym{" .. tex_escape(cp) .. "}"': 1,
+            'out[#out + 1] = "{\\\\XeTeXinterchartokenstate=0\\\\guidehanmono " .. tex_escape(cp) .. "}"': 1,
+            "out[#out + 1] = tex_escape(cp)": 1,
+            "out[#out + 1] = utf8.char(cp)": 1,
+            'res[#res + 1] = pandoc.RawInline("latex", "\\\\gsym{" .. tex_escape(cp) .. "}")': 1,
+            "return map[cp] or utf8.char(cp)": 1,
+            "return utf8.char(cp)": 1,
+            "t = tex_escape(cp)": 1,
+        }
     )
-    found_cmp = sorted(" ".join(m.group(0).split()) for m in cmp_re.finditer(helper_or_sym))
-    allowed_cmp = sorted(
-        ["cp == 9", "cp == 32", "cp == 92", "cp == 123", "cp == 125", "cp > 127"]
+    expected_routing_lines = Counter(
+        {
+            'c = "han"': 2,
+            'c = "sym"': 2,
+            'elseif cls == "sym" then': 2,
+            "elseif is_sym(cp) then": 3,
+            "elseif not lang_label and not IGNORED_LANG_CLASSES[cls] then": 1,
+            "for _, cls in ipairs(el.classes or {}) do": 1,
+            "if c ~= cls then flush(); cls = c end": 2,
+            'if cls == "han" then': 2,
+            'if cls == "numberLines" or cls == "number-lines" then': 1,
+            "if is_sym(cp) then": 1,
+            "if is_sym(cp) then has = true; break end": 1,
+            "lang_label = cls": 1,
+            "local SYM_RANGES = {": 1,
+            "local SYM_SINGLE = {": 1,
+            'local c = "plain"': 2,
+            "local out, cur, cls = {}, {}, nil": 2,
+            'out[#out + 1] = "\\\\gsym{" .. tex_escape(cp) .. "}"': 1,
+            'res[#res + 1] = pandoc.RawInline("latex", "\\\\gsym{" .. tex_escape(cp) .. "}")': 1,
+            't = "\\\\gmsym{" .. t .. "}"': 1,
+            't = "{\\\\guidesymmono " .. t .. "}"': 1,
+        }
     )
-    if found_cmp != allowed_cmp:
+    found_cp_lines: Counter[str] = Counter()
+    found_routing_lines: Counter[str] = Counter()
+    for line in helper_or_sym.splitlines():
+        norm = " ".join(line.split())
+        if not norm:
+            continue
+        if re.search(r"(?<![A-Za-z0-9_])cp(?![A-Za-z0-9_])", norm):
+            found_cp_lines[norm] += 1
+        if (
+            re.search(r"(?i)sym|\bhan\b", norm)
+            or re.search(r"(?<![A-Za-z0-9_])cls(?![A-Za-z0-9_])", norm)
+            or re.search(r"(?<![A-Za-z0-9_])c\s*=[^=]", norm)
+            or re.search(r"(?<![A-Za-z0-9_])c\s*~=", norm)
+        ):
+            found_routing_lines[norm] += 1
+    if found_cp_lines != expected_cp_lines:
         errors.append(
             "docs/guide/tools/codeblock.lua: `cp` comparisons outside the pinned helpers/`is_sym` "
-            f"must stay the fixed non-routing set {allowed_cmp}; found {found_cmp} "
-            "(an extra comparison could route code points that header.tex does not)"
+            f"must stay in the pinned canonical lines (unexpected {dict(found_cp_lines - expected_cp_lines)}; "
+            f"missing {dict(expected_cp_lines - found_cp_lines)})"
         )
-    # Indirect `cp` routing must not evade the comparison accounting above:
-    # an anonymous predicate applied to `cp` (`(function(x) return x == N
-    # end)(cp)`), arithmetic on `cp` (`(cp - N) == 0`), an inline table
-    # literal indexed by `cp` (`({[N]=true})[cp]`), or a plain alias
-    # (`local x = cp`) would each route code points header.tex does not.
-    # The only anonymous function in the file is the pinned pandoc walker
-    # callback `Code = function(c)`.
-    anon_fns = len(re.findall(r"(?<![A-Za-z0-9_])function\s*\(", helper_or_sym))
-    pinned_anon = len(re.findall(r"(?<![A-Za-z0-9_])Code\s*=\s*function\s*\(\s*c\s*\)", helper_or_sym))
-    if anon_fns != pinned_anon:
+    if found_routing_lines != expected_routing_lines:
         errors.append(
-            "docs/guide/tools/codeblock.lua: anonymous `function(...)` expressions are forbidden "
-            "except the pinned `Code = function(c)` walker callback "
-            "(an anonymous predicate applied to `cp` could route code points that header.tex does not)"
+            "docs/guide/tools/codeblock.lua: classification/routing lines must stay in the pinned "
+            f"canonical whitelist (unexpected {dict(found_routing_lines - expected_routing_lines)}; "
+            f"missing {dict(expected_routing_lines - found_routing_lines)})"
         )
-    if re.search(
-        r"(?<![A-Za-z0-9_])cp\s*[-+*/%^]|[0-9]\s*[-+*/%^]\s*\(?\s*cp(?![A-Za-z0-9_])",
-        helper_or_sym,
+    else_count = len(re.findall(r"(?<![A-Za-z0-9_])else(?![A-Za-z0-9_])", code))
+    if else_count != 5:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `else` branches must stay the pinned canonical set "
+            f"(found {else_count}, expected 5)"
+        )
+    for helper_name, expected_count in (
+        ("is_halfwidth_cjk", 3),
+        ("is_cjk_font", 6),
+        ("is_zero_width", 3),
+        ("is_wide_emoji", 2),
     ):
-        errors.append(
-            "docs/guide/tools/codeblock.lua: arithmetic on `cp` outside the pinned helpers/`is_sym` "
-            "is forbidden (e.g. `(cp - N) == 0` could route code points that header.tex does not)"
-        )
-    if re.search(r"\}\s*\)*\s*\[\s*cp\s*\]", helper_or_sym):
-        errors.append(
-            "docs/guide/tools/codeblock.lua: an inline table literal indexed by `cp` "
-            "(e.g. `({[N]=true})[cp]`) is forbidden outside the pinned helpers/`is_sym`"
-        )
-    if re.search(r"(?<![A-Za-z0-9_])local\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*cp(?![A-Za-z0-9_])", helper_or_sym):
-        errors.append(
-            "docs/guide/tools/codeblock.lua: aliasing `cp` (`local x = cp`) outside the pinned "
-            "helpers/`is_sym` is forbidden (comparisons on the alias would evade the accounting)"
-        )
+        helper_count = len(re.findall(rf"(?<![A-Za-z0-9_]){helper_name}(?![A-Za-z0-9_])", code))
+        if helper_count != expected_count:
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: `{helper_name}` must occur exactly {expected_count} "
+                f"times in code (definition + pinned call sites; found {helper_count})"
+            )
 
     # The exclusion helpers are declarative range disjunctions and must stay
     # disjoint from the symbol set: an overlapping helper range would make
@@ -1147,7 +1338,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])uvx(?![A-Za-z0-9_])", "uvx (unpinned tool run)"),
             (r"(?<![A-Za-z0-9_])uv\s+tool\s+(?:run|install)\b", "uv tool run/install"),
             (r"(?<![A-Za-z0-9_])rustup\s+toolchain\s+(?:install|add)\b", "rustup toolchain install/add (unpinned toolchain)"),
-            (r"(?<![A-Za-z0-9_])rustup\s+(?:default|update|override)\b", "rustup default/update/override (moving toolchain)"),
+            (r"(?<![A-Za-z0-9_])rustup\s+override\b", "rustup override (unpinned toolchain override)"),
             (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
         ):
             if re.search(pat, text):
@@ -1170,6 +1361,16 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: npx may only run the lockfile-pinned `playwright` CLI "
                     f"(got `npx {m.group(1).strip()}`)"
                 )
+        # `rustup default` / `rustup update` may only pin an exact x.y.z
+        # toolchain; moving channels (`stable`, bare update-all) are forbidden.
+        for m in re.finditer(r"(?<![A-Za-z0-9_])rustup\s+(default|update)\b([^\n;|&]*)", text):
+            sub, rest = m.group(1), m.group(2).strip()
+            channel = next((a for a in rest.split() if not a.startswith("-")), None)
+            if channel is None or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
+                errors.append(
+                    f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
+                    f"(moving channel is forbidden; got `rustup {sub}{' ' + rest if rest else ''}`)"
+                )
         # Every cargo install (any workflow, any toolchain selector) must pin
         # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
         # are moving references.
@@ -1191,8 +1392,6 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # rejected. Clone/fetch/checkout/remote keep their pinned forms and other
         # ref-taking porcelain (reset/restore/merge/rebase/cherry-pick/worktree/
         # stash/clean/apply/branch/tag/pull/switch/submodule) is forbidden.
-        # `--exec-path` is deliberately not allowlisted: it redirects git to
-        # arbitrary helper binaries, i.e. unpinned code execution (INV-08).
         git_value_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
         git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
         for gm in re.finditer(r"(?<![A-Za-z0-9_.-])git\b", text):
@@ -1330,8 +1529,8 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             return uses_ref, {}
         first = item_lines[0]
         dash_col = len(first) - len(first.lstrip())
-        dm = re.match(r"^(\s*)-\s*(.*)$", first)
-        content = dm.group(2) if dm else first.strip()
+        dm = re.match(r"^(\s*)-(?:\s+(.*))?$", first)
+        content = (dm.group(2) or "") if dm else first.strip()
         if content.lstrip().startswith("{"):
             # Flow mapping step: `- {uses: ..., with: {...}}`, possibly multi-line.
             joined = " ".join([content.strip()] + [l.strip() for l in item_lines[1:]])
@@ -1340,14 +1539,17 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             with_raw = flow.get("with", "")
             inputs = parse_flow_mapping(with_raw) if with_raw.strip().startswith("{") else {}
             return ref, inputs
-        # Block mapping step: content of `- ` on the first line, following lines indented.
-        # A bare `-` line puts the mapping on the following lines; its base
-        # indent is that of the first non-empty following line.
+        # Block mapping step: content of `- ` on the first line, or a standalone
+        # `-` line whose mapping begins on the next indented line (INV-03/INV-08).
         if content.strip():
-            base = len(first) - len(first.lstrip()) + 2
+            base = first.find(content, dash_col + 1)
+            if base < 0:
+                base = dash_col + 2
         else:
-            following = [ln for ln in item_lines[1:] if ln.strip()]
-            base = (len(following[0]) - len(following[0].lstrip())) if following else dash_col + 2
+            base = next(
+                (len(ln) - len(ln.lstrip()) for ln in item_lines[1:] if ln.strip()),
+                dash_col + 2,
+            )
         entries: list[tuple[int, str]] = [(base, content)]
         for ln in item_lines[1:]:
             if not ln.strip():
@@ -1401,9 +1603,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         i = 0
         while i < n:
             line = lines[i]
-            # A bare `-` line is also a step item: its mapping (`uses:` /
-            # `with:`) sits on the following indented lines.
-            dm = re.match(r"^(\s*)-(?:\s+(.*))?\s*$", line)
+            dm = re.match(r"^(\s*)-(?:\s+(.*))?$", line)
             if not dm:
                 i += 1
                 continue
@@ -2591,11 +2791,12 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             wf_append("      - run: cargo binstall ripgrep\n", fname="ci.yml"),
             "cargo binstall (unpinned binary install)",
         )
-        # 18. Round-6 gate bypasses: bare-dash step items, indirect Lua `cp`
-        # routing (anonymous predicate / inline table / arithmetic), and
-        # moving rustup channels plus git `--exec-path` helper redirection.
+        # 18. Round-6 gate bypasses: standalone `-` step lines, indirect Lua
+        # classification expressions (anonymous function, table lookup,
+        # arithmetic, global/upvalue table lookup, bitwise operators), and
+        # unpinned `rustup default/update/override` / `git --exec-path`.
         expect_fail(
-            "neg_wf_bare_dash_step_ref",
+            "neg_wf_standalone_dash_step",
             wf_append(
                 "      -\n"
                 "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
@@ -2606,47 +2807,104 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             ),
             "with.ref `develop` must pin",
         )
-        for case_name, probe, expect in (
-            (
-                "neg_lua_anon_predicate_cp",
-                "(function(x) return x == 9731 end)(cp)",
-                "anonymous `function(...)` expressions are forbidden",
-            ),
-            (
-                "neg_lua_inline_table_cp",
-                "({[9731]=true})[cp]",
-                "inline table literal indexed by `cp`",
-            ),
-            (
-                "neg_lua_cp_arithmetic",
-                "(cp - 9731) == 0",
-                "arithmetic on `cp`",
-            ),
-        ):
-            expect_fail(
-                case_name,
-                lambda d, probe=probe: (d / "docs/guide/tools/codeblock.lua").write_text(
-                    (d / "docs/guide/tools/codeblock.lua")
-                    .read_text(encoding="utf-8")
-                    .replace(
+
+        def add_composite_standalone_dash(d: pathlib.Path) -> None:
+            act = d / ".github/actions/probe"
+            act.mkdir(parents=True, exist_ok=True)
+            (act / "action.yml").write_text(
+                "name: probe\nruns:\n  using: composite\n  steps:\n"
+                "    -\n"
+                "      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+                "      with:\n"
+                "        repository: klaw-lean4/klaw-lean4\n"
+                "        ref: develop\n",
+                encoding="utf-8",
+            )
+            pth = d / ".github/workflows/guide-pdf.yml"
+            pth.write_text(
+                pth.read_text(encoding="utf-8") + "      - uses: ./.github/actions/probe\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "neg_wf_composite_standalone_dash_step",
+            add_composite_standalone_dash,
+            "with.ref `develop` must pin",
+        )
+
+        def lua_elseif_probe(probe: str, prelude: str = "") -> Any:
+            def fn(d: pathlib.Path) -> None:
+                pth = d / "docs/guide/tools/codeblock.lua"
+                text = pth.read_text(encoding="utf-8")
+                if prelude:
+                    text = text.replace("local WRAP = 92", prelude + "local WRAP = 92", 1)
+                pth.write_text(
+                    text.replace(
                         "    elseif is_sym(cp) then\n      c = \"sym\"",
-                        f"    elseif {probe} then\n      c = \"sym\"\n"
-                        "    elseif is_sym(cp) then\n      c = \"sym\"",
+                        probe + "    elseif is_sym(cp) then\n      c = \"sym\"",
                         1,
                     ),
                     encoding="utf-8",
-                ),
-                expect,
+                )
+            return fn
+
+        expect_fail(
+            "neg_lua_anon_fn_routing",
+            lua_elseif_probe("    elseif (function(x) return x == 9731 end)(cp) then\n      c = \"sym\"\n"),
+            "`if`/`elseif` conditions must stay the pinned",
+        )
+        expect_fail(
+            "neg_lua_table_lookup_routing",
+            lua_elseif_probe("    elseif ({[9731]=true})[cp] then\n      c = \"sym\"\n"),
+            "`if`/`elseif` conditions must stay the pinned",
+        )
+        expect_fail(
+            "neg_lua_arithmetic_routing",
+            lua_elseif_probe("    elseif (cp - 9731) == 0 then\n      c = \"sym\"\n"),
+            "`if`/`elseif` conditions must stay the pinned",
+        )
+        expect_fail(
+            "neg_lua_evil_global_table_routing",
+            lua_elseif_probe(
+                "    elseif EVIL[cp] then\n      c = \"sym\"\n",
+                prelude="EVIL = {[9731]=true}\n",
+            ),
+            "`if`/`elseif` conditions must stay the pinned",
+        )
+        expect_fail(
+            "neg_lua_evil_local_table_routing",
+            lua_elseif_probe(
+                "    elseif EVIL[cp] then\n      c = \"sym\"\n",
+                prelude="local EVIL = {[9731]=true}\n",
+            ),
+            "`if`/`elseif` conditions must stay the pinned",
+        )
+        for bitwise_name, bitwise_probe in (
+            ("neg_lua_bitwise_and_routing", "(cp & 0xFFFF) == 9731"),
+            ("neg_lua_bitwise_or_routing", "(cp | 0x10000) == 0x12603"),
+            ("neg_lua_bitwise_xor_routing", "(cp ~ 0xFFFF) == 0xD9FC"),
+            ("neg_lua_bitwise_shr_routing", "(cp >> 1) == 4865"),
+            ("neg_lua_bitwise_shl_routing", "(cp << 1) == 19462"),
+        ):
+            expect_fail(
+                bitwise_name,
+                lua_elseif_probe(f"    elseif {bitwise_probe} then\n      c = \"sym\"\n"),
+                "`if`/`elseif` conditions must stay the pinned",
             )
         expect_fail(
             "neg_wf_rustup_default_stable",
             wf_append("      - run: rustup default stable\n", fname="ci.yml"),
-            "rustup default/update/override (moving toolchain)",
+            "`rustup default` must pin an exact x.y.z toolchain version",
         )
         expect_fail(
             "neg_wf_rustup_update_stable",
             wf_append("      - run: rustup update stable\n", fname="ci.yml"),
-            "rustup default/update/override (moving toolchain)",
+            "`rustup update` must pin an exact x.y.z toolchain version",
+        )
+        expect_fail(
+            "neg_wf_rustup_override_stable",
+            wf_append("      - run: rustup override set stable\n", fname="ci.yml"),
+            "rustup override (unpinned toolchain override)",
         )
         expect_fail(
             "neg_wf_git_exec_path",
