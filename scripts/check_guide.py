@@ -1655,9 +1655,17 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         - Outside single quotes, backslash escapes are unescaped in ONE pass (POSIX sh
           semantics): `pn\\pm` -> `pnpm` (caught), while double backslash `pn\\\\pm`
           unescapes once to literal `pn\\pm` (not over-folded into `pnpm`, INV-08/INV-09).
+        - Shell metacharacters inside quotes (`;|&()<>[]` and newlines) are
+          literal argument text, not syntax, so they are masked: quoted
+          `echo "a; b"` is one segment, and a quoted `"<<EOF"`/`"[["` can
+          neither start a heredoc/`[[ ... ]]` erasure that hides the next
+          command line nor be split into a phantom command (INV-08/INV-09).
+          `$`/`{}` stay visible so pinned `${VAR}` forms still check.
         """
+        quoted_meta = set(";|&()<>[]")
         out: list[str] = []
         q = ""
+        subst_depth = 0
         i = 0
         n = len(text)
         while i < n:
@@ -1667,6 +1675,10 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     q = ""
                 elif ch == "`":
                     out.append("\x00SQBT\x00")
+                elif ch in quoted_meta:
+                    out.append("\x00")
+                elif ch == "\n":
+                    out.append(" ")
                 else:
                     out.append(ch)
                 i += 1
@@ -1696,10 +1708,23 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                         i += 2
                         continue
                     out.append("\\")
-                    out.append(nxt)
+                    out.append("\x00" if nxt in quoted_meta else nxt)
                     i += 2
                     continue
-                out.append(ch)
+                if ch == "(" and (subst_depth > 0 or (out and out[-1] == "$")):
+                    # `$(...)` inside double quotes still executes; keep its
+                    # parentheses (and the pinned-form check) visible.
+                    subst_depth += 1
+                    out.append(ch)
+                elif ch == ")" and subst_depth > 0:
+                    subst_depth -= 1
+                    out.append(ch)
+                elif ch in quoted_meta and subst_depth == 0:
+                    out.append("\x00")
+                elif ch == "\n" and subst_depth == 0:
+                    out.append(" ")
+                else:
+                    out.append(ch)
                 i += 1
                 continue
             # Unquoted shell context
@@ -2096,7 +2121,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 continue
             dsub = dtoks[di]
             di += 1
-            if dsub == "container" and di < len(dtoks):
+            if dsub in ("container", "image") and di < len(dtoks):
                 dsub = dtoks[di]
                 di += 1
             if dsub in ("build", "buildx", "compose"):
@@ -2301,118 +2326,311 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: npx --package is forbidden (unpinned remote package, INV-08); got `npx {m.group(1).strip()}`"
                 )
                 continue
+            pre_pkg_args = []
+            for a in npx_args:
+                if not a.startswith("-"):
+                    break
+                pre_pkg_args.append(a)
+            if any(
+                a in ("-c", "--call", "--shell-auto-fallback")
+                or a.startswith("--call=")
+                or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a)
+                for a in pre_pkg_args
+            ):
+                errors.append(
+                    f"{rel}: npx --call is forbidden (arbitrary shell execution, INV-08); got `npx {m.group(1).strip()}`"
+                )
+                continue
             pkg = next((a for a in npx_args if not a.startswith("-")), None)
             if pkg is None or pkg != "playwright":
                 errors.append(
                     f"{rel}: npx may only run the lockfile-pinned `playwright` CLI "
                     f"(got `npx {m.group(1).strip()}`)"
                 )
-        # `rustup default` / `rustup update` may only pin an exact x.y.z
-        # toolchain; moving channels (`stable`, bare update-all) are forbidden.
-        for m in re.finditer(r"(?<![A-Za-z0-9_])rustup\s+(default|update)\b([^\n;|&]*)", text):
-            sub, rest = m.group(1), m.group(2).strip()
-            channel = next((a for a in rest.split() if not a.startswith("-")), None)
-            if channel is None or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
-                errors.append(
-                    f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
-                    f"(moving channel is forbidden; got `rustup {sub}{' ' + rest if rest else ''}`)"
-                )
-        # JS package-manager subcommands are tokenized so global options placed
-        # before the subcommand (`npm -g install`, `npm --yes exec`,
-        # `pnpm --dir web add`, `yarn --cwd web add`) cannot hide an unpinned
-        # install/exec/create/update from the patterns above (INV-08).
-        # Lockfile installs (`npm ci`, `pnpm install --frozen-lockfile`,
-        # `yarn install --immutable`) and `run` scripts stay allowed; every
-        # other fetch/upgrade subcommand is forbidden regardless of flag
-        # placement. `corepack <manager> ...` proxy forms are covered because
-        # the manager token itself is matched.
-        js_opts_with_arg = {
-            "--dir", "--cwd", "--prefix", "--workspace", "--filter", "-C", "-w",
-            "--registry", "--cache", "--userconfig", "--globalconfig",
-            "--loglevel", "--tag", "--otp",
-        }
-        js_banned_subs = {
-            "npm": {"install", "i", "add", "exec", "x", "create", "init",
-                    "update", "upgrade", "up"},
-            "yarn": {"add", "create", "init", "update", "upgrade", "up",
-                     "exec", "dlx", "global"},
-            "pnpm": {"add", "create", "init", "update", "upgrade", "up",
-                     "exec", "dlx", "global", "self-update"},
-        }
-        for m in re.finditer(r"(?<![A-Za-z0-9_./\\-])(npm|yarn|pnpm)(?:\.exe)?\b([^\n;|&]*)", text):
-            manager, rest = m.group(1), m.group(2)
-            toks = rest.split()
+        # `rustup` subcommands are tokenized (global flags may precede the
+        # subcommand: `rustup --verbose default stable`) and allowlisted:
+        # `default`/`update` only with an exact x.y.z toolchain, read-only
+        # `show`/`which`/`toolchain list`/`component list`/`target list`,
+        # and version/help flags. Component/target/self/toolchain installs
+        # fetch from a moving channel and are forbidden (INV-08).
+        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])rustup(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+            toks = m.group(1).split()
             idx = 0
-            while idx < len(toks) and toks[idx].startswith("-"):
-                tok = toks[idx]
-                if tok == "--":
-                    idx += 1
-                    break
-                idx += 2 if tok in js_opts_with_arg else 1
+            while idx < len(toks) and toks[idx] in (
+                "--verbose", "-v", "--quiet", "-q", "--help", "-h",
+                "--version", "-V",
+            ):
+                idx += 1
             if idx >= len(toks):
                 continue
             sub = toks[idx]
-            if sub in js_banned_subs[manager]:
-                errors.append(
-                    f"{rel}: `{manager} {sub}` is forbidden in workflows "
-                    "(unpinned code fetch; use the lockfile install, INV-08)"
-                )
-            elif manager == "yarn" and sub == "set" and idx + 1 < len(toks) and toks[idx + 1] == "version":
-                ver_toks = [t for t in toks[idx + 2:] if not t.startswith("-")]
-                if len(ver_toks) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", ver_toks[0]):
+            rest_toks = toks[idx + 1:]
+            positional = [t for t in rest_toks if not t.startswith("-")]
+            if sub in ("default", "update"):
+                channel = positional[0] if positional else None
+                if channel is None or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
                     errors.append(
-                        f"{rel}: `yarn set version` must pin an exact x.y.z version "
-                        f"(moving tag is forbidden; got `yarn set version {' '.join(ver_toks)}`)"
+                        f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
+                        f"(moving channel is forbidden; got `rustup {sub}{' ' + ' '.join(rest_toks) if rest_toks else ''}`)"
                     )
-            elif manager == "yarn" and sub == "plugin" and idx + 1 < len(toks) and toks[idx + 1] == "import":
-                errors.append(
-                    f"{rel}: `yarn plugin import` is forbidden in workflows "
-                    "(unpinned plugin fetch, INV-08)"
-                )
-            elif manager == "pnpm" and sub == "env" and idx + 1 < len(toks) and toks[idx + 1] in ("use", "add"):
-                env_sub = toks[idx + 1]
-                ver_toks = [t for t in toks[idx + 2:] if not t.startswith("-")]
-                if len(ver_toks) != 1 or not re.fullmatch(r"v?\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", ver_toks[0]):
-                    errors.append(
-                        f"{rel}: `pnpm env {env_sub}` must pin an exact x.y.z version "
-                        f"(moving tag is forbidden; got `pnpm env {env_sub} {' '.join(ver_toks)}`)"
-                    )
-        # `corepack prepare`/`use`/`install`/`pack` fetch a package manager at
-        # run time, so EVERY spec token must pin an exact x.y.z version
-        # (`yarn@4.5.0`); moving tags (`yarn@stable`, `pnpm@latest`),
-        # major-only pins, a bare manager name, and a second moving spec
-        # (`corepack prepare yarn@4.5.0 pnpm@stable`) are forbidden, as is
-        # `corepack up` (registry-latest upgrade) (INV-08). `corepack enable`
-        # and the `corepack <manager> ...` proxy forms are covered above.
-        for m in re.finditer(r"(?<![A-Za-z0-9_.-])corepack\s+(prepare|use|install|pack|up)\b([^\n;|&]*)", text):
-            sub, rest = m.group(1), m.group(2).strip()
-            if sub == "up":
-                errors.append(
-                    f"{rel}: `corepack up` is forbidden in workflows "
-                    "(moving registry-latest upgrade, INV-08)"
-                )
+            elif sub in ("show", "which"):
                 continue
-            toks = rest.split()
-            specs: list[str] = []
+            elif sub in ("toolchain", "component", "target"):
+                if positional[:1] != ["list"]:
+                    errors.append(
+                        f"{rel}: `rustup {sub} {' '.join(positional)}` is forbidden in workflows "
+                        "(unpinned toolchain/component/target fetch, INV-08)"
+                    )
+            else:
+                errors.append(
+                    f"{rel}: `rustup {sub}` is not in the pinned allowlist "
+                    "(only exact x.y.z default/update and read-only forms may run, INV-08)"
+                )
+        # JS package-manager subcommands are tokenized and ALLOWLISTED (a
+        # denylist misses aliases like `npm isntall` and package-argument
+        # installs like `pnpm i some-pkg`): global options placed before the
+        # subcommand (`npm -g install`, `npm --audit-level moderate install`,
+        # `pnpm --dir web add`) cannot hide what follows, unknown options
+        # fail closed, and only lockfile installs (`npm ci` without package
+        # arguments, `pnpm install --frozen-lockfile`, `yarn install
+        # --immutable`), `run`/`test` scripts, read-only `list`, and
+        # exact-version `yarn set version` / `pnpm env use|add` forms may
+        # run (INV-08). `corepack <manager> ...` proxy forms are covered
+        # because the manager token itself is matched.
+        js_opts_with_arg = {
+            "--dir", "--cwd", "--prefix", "--workspace", "--filter", "-C", "-w",
+            "--registry", "--cache", "--userconfig", "--globalconfig",
+            "--loglevel", "--tag", "--otp", "--audit-level", "--before",
+            "--os", "--cpu", "--libc", "--store-dir", "--reporter", "--mutex",
+            "--modules-folder", "--script-shell", "--node-options",
+            "--lockfile-dir", "--virtual-store-dir", "--modules-dir",
+            "--global-dir", "--state-dir", "--cache-dir", "--node-linker",
+            "--package-import-method", "--install-directory", "-o",
+            "--output", "--depth", "--install-strategy", "--save-prefix",
+            "--engine-strict", "--fetch-retries", "--fetch-retry-factor",
+            "--fetch-retry-mintimeout", "--fetch-retry-maxtimeout",
+            "--fetch-timeout", "--https-proxy", "--proxy", "--cafile",
+            "--cert", "--key", "--maxsockets", "--local-address",
+            "--global-style", "--hoist-pattern", "--public-hoist-pattern",
+            "--resolution-mode", "--child-concurrency", "--network-concurrency",
+            "--side-effects-cache", "--use-node-version", "--global-bin-dir",
+            "--global-pkg-dir", "--ignore-workspace-root-check",
+        }
+        js_flag_only_opts = {
+            "-g", "--global", "--yes", "-y", "--silent", "-s", "--quiet",
+            "-q", "--verbose", "-d", "--dev", "-D", "--save-dev", "-S",
+            "--save", "-E", "--save-exact", "--frozen-lockfile",
+            "--immutable", "--prefer-offline", "--offline",
+            "--ignore-scripts", "--no-audit", "--no-fund", "--audit",
+            "--fund", "--dry-run", "--json", "--production", "--prod", "-P",
+            "--no-optional", "--optional", "--force", "-f", "--check-files",
+            "--flat", "--ignore-engines", "--ignore-platform",
+            "--ignore-optional", "--no-bin-links", "--no-lockfile",
+            "--pure-lockfile", "--update-checksums",
+            "--verify-store-integrity", "--strict-peer-dependencies",
+            "--auto-install-peers", "--shamefully-hoist", "--hoist",
+            "--version", "-v", "--help", "-h", "--activate", "--ignore-workspace",
+            "--recursive", "-r", "--parallel", "--stream", "--aggregate-output",
+            "--use-stderr", "--reporter-hide-prefix", "--long", "--parseable",
+            "--global-style", "--legacy-peer-deps", "--strict-peer-deps",
+            "--prefer-dedupe", "--dedupe", "--no-save", "--save-bundle",
+            "--save-optional", "-O", "--save-peer", "--ignore-scripts",
+        }
+
+        def js_positional_and_flags(
+            manager: str, toks: list[str]
+        ) -> tuple[list[str], list[str]]:
+            """Split manager argument tokens into positionals and flags,
+            skipping known value options; unknown options fail closed."""
+            positional: list[str] = []
+            flags: list[str] = []
             idx = 0
+            end_of_opts = False
             while idx < len(toks):
                 tok = toks[idx]
-                if tok in ("-o", "--output", "--install-directory"):
-                    idx += 2
-                    continue
-                if tok.startswith("-"):
+                if not end_of_opts and tok == "--":
+                    end_of_opts = True
                     idx += 1
                     continue
-                specs.append(tok)
+                if not end_of_opts and tok.startswith("-") and tok != "-":
+                    flags.append(tok)
+                    if "=" in tok:
+                        idx += 1
+                        continue
+                    if tok in js_opts_with_arg:
+                        idx += 2
+                        continue
+                    if tok in js_flag_only_opts or re.fullmatch(
+                        r"-[A-Za-z]+", tok
+                    ) and all(
+                        f"-{ch}" in js_flag_only_opts for ch in tok[1:]
+                    ):
+                        idx += 1
+                        continue
+                    errors.append(
+                        f"{rel}: `{manager}` option `{tok}` is not in the pinned allowlist "
+                        "(unknown package-manager options fail closed, INV-08)"
+                    )
+                    idx += 1
+                    continue
+                positional.append(tok)
                 idx += 1
-            if not specs or not all(
-                re.fullmatch(r"(?:yarn|pnpm|npm)@\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", spec)
-                for spec in specs
-            ):
-                errors.append(
-                    f"{rel}: `corepack {sub}` must pin an exact x.y.z package-manager version "
-                    f"(moving tag is forbidden; got `corepack {sub}{' ' + rest if rest else ''}`)"
+            return positional, flags
+
+        def js_exact_version(tok: str, *, allow_v: bool = False) -> bool:
+            return bool(
+                re.fullmatch(
+                    r"(?:v)?\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?"
+                    if allow_v
+                    else r"\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?",
+                    tok,
                 )
+            )
+
+        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])(npm|yarn|pnpm)(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+            manager, rest = m.group(1), m.group(2)
+            toks = rest.split()
+            # Global options before the subcommand, tokenized so a value
+            # option (`--audit-level moderate`, `--store-dir <dir>`) cannot
+            # be mistaken for the subcommand and hide what follows.
+            idx = 0
+            while idx < len(toks) and toks[idx].startswith("-") and toks[idx] != "-":
+                tok = toks[idx]
+                if "=" in tok:
+                    idx += 1
+                    continue
+                if tok in js_opts_with_arg:
+                    idx += 2
+                    continue
+                if tok in js_flag_only_opts or (
+                    re.fullmatch(r"-[A-Za-z]+", tok)
+                    and all(f"-{ch}" in js_flag_only_opts for ch in tok[1:])
+                ):
+                    idx += 1
+                    continue
+                errors.append(
+                    f"{rel}: `{manager}` option `{tok}` is not in the pinned allowlist "
+                    "(unknown package-manager options fail closed, INV-08)"
+                )
+                idx += 1
+            if idx >= len(toks):
+                continue
+            sub = toks[idx]
+            sub_toks = toks[idx + 1:]
+            if manager == "npm" and sub == "ci":
+                positional, _flags = js_positional_and_flags(manager, sub_toks)
+                if positional:
+                    errors.append(
+                        f"{rel}: `npm ci` must not take package arguments "
+                        f"(lockfile install only; got `npm ci {' '.join(positional)}`)"
+                    )
+            elif manager in ("pnpm", "yarn") and sub in ("install", "i"):
+                positional, flags = js_positional_and_flags(manager, sub_toks)
+                required = (
+                    ("--frozen-lockfile",)
+                    if manager == "pnpm"
+                    else ("--immutable", "--frozen-lockfile")
+                )
+                if positional or not any(f in flags for f in required):
+                    errors.append(
+                        f"{rel}: `{manager} {sub}` must be a lockfile install without "
+                        f"package arguments and with {' or '.join(required)} "
+                        "(unpinned package fetch is forbidden, INV-08)"
+                    )
+            elif sub in ("run", "run-script", "test", "t", "list", "ls"):
+                continue
+            elif manager == "yarn" and sub == "set":
+                positional, _flags = js_positional_and_flags(manager, sub_toks)
+                if (
+                    len(positional) != 2
+                    or positional[0] != "version"
+                    or not js_exact_version(positional[1])
+                ):
+                    errors.append(
+                        f"{rel}: `yarn set version` must pin an exact x.y.z version "
+                        f"(moving tag is forbidden; got `yarn set {' '.join(positional)}`)"
+                    )
+            elif manager == "yarn" and sub == "plugin":
+                errors.append(
+                    f"{rel}: `yarn plugin {' '.join(sub_toks)}` is forbidden in workflows "
+                    "(unpinned plugin fetch, INV-08)"
+                )
+            elif manager == "pnpm" and sub == "env":
+                positional, _flags = js_positional_and_flags(manager, sub_toks)
+                if positional == ["list"]:
+                    continue
+                if (
+                    len(positional) != 2
+                    or positional[0] not in ("use", "add")
+                    or not js_exact_version(positional[1], allow_v=True)
+                ):
+                    env_sub = positional[0] if positional else ""
+                    errors.append(
+                        f"{rel}: `pnpm env {env_sub}` must pin an exact x.y.z version "
+                        f"(moving tag is forbidden; got `pnpm env {' '.join(positional)}`)"
+                    )
+            else:
+                errors.append(
+                    f"{rel}: `{manager} {sub}` is not in the pinned allowlist "
+                    "(only lockfile install, run/test, and exact-version forms may run; "
+                    "unpinned code fetch is forbidden, INV-08)"
+                )
+        # `corepack` is tokenized the same way (global options may precede
+        # the subcommand) and allowlisted: `enable`/`disable`, exact-x.y.z
+        # `prepare`/`use`/`install`/`pack` (EVERY spec token checked, so a
+        # second moving spec cannot hide), or delegation to a manager whose
+        # own allowlist above applies. `corepack up` (registry-latest
+        # upgrade) and every other subcommand are forbidden (INV-08).
+        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])corepack(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+            toks = m.group(1).split()
+            idx = 0
+            while idx < len(toks) and toks[idx].startswith("-") and toks[idx] != "-":
+                tok = toks[idx]
+                if "=" in tok:
+                    idx += 1
+                    continue
+                if tok in ("--install-directory", "-o", "--output"):
+                    idx += 2
+                    continue
+                if tok in ("--help", "-h", "--version", "-v", "--activate",
+                           "-g", "--global"):
+                    idx += 1
+                    continue
+                errors.append(
+                    f"{rel}: `corepack` option `{tok}` is not in the pinned allowlist "
+                    "(unknown package-manager options fail closed, INV-08)"
+                )
+                idx += 1
+            if idx >= len(toks):
+                continue
+            sub = toks[idx]
+            sub_toks = toks[idx + 1:]
+            if sub in ("npm", "pnpm", "yarn"):
+                continue
+            if sub in ("enable", "disable"):
+                positional, _flags = js_positional_and_flags("corepack", sub_toks)
+                if any("@" in tok for tok in positional):
+                    errors.append(
+                        f"{rel}: `corepack {sub}` must not take a version-tagged spec "
+                        f"(moving tag is forbidden; got `corepack {sub} {' '.join(positional)}`)"
+                    )
+                continue
+            if sub in ("prepare", "use", "install", "pack"):
+                specs, _flags = js_positional_and_flags("corepack", sub_toks)
+                if not specs or not all(
+                    re.fullmatch(r"(?:yarn|pnpm|npm)@\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", spec)
+                    for spec in specs
+                ):
+                    errors.append(
+                        f"{rel}: `corepack {sub}` must pin an exact x.y.z package-manager version "
+                        f"(moving tag is forbidden; got `corepack {sub}{' ' + ' '.join(sub_toks) if sub_toks else ''}`)"
+                    )
+                continue
+            errors.append(
+                f"{rel}: `corepack {sub}` is not in the pinned allowlist "
+                "(only enable/disable, exact x.y.z prepare/use/install/pack, and manager "
+                "delegation may run, INV-08)"
+            )
         # Lead-command allowlist for every `run:` shell segment (INV-08).
         # Enumerating interpreters/runners is whack-a-mole: any command that
         # is not in the reviewed set below is rejected as a segment lead,
@@ -2581,8 +2799,19 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     heredocs.append(hm.group(1))
             body = "\n".join(kept)
             body = re.sub(r"\$\{\{.*?\}\}", " GH_EXPR ", body, flags=re.DOTALL)
-            body = re.sub(r"\[\[.*?\]\]", " true ", body, flags=re.DOTALL)
-            body = re.sub(r"\(\([^)]*\)\)", " true ", body)
+            # `[[ ... ]]` / `(( ... ))` are erased only in command position
+            # on a single line; a literal `echo [[` argument must not erase
+            # the following command lines (INV-08).
+            body = re.sub(
+                r"(?m)(^|[;|&]\s*|\b(?:if|elif|while|until|then|do)\s+|!\s+)\[\[[^\n]*?\]\]",
+                r"\1 true ",
+                body,
+            )
+            body = re.sub(
+                r"(?m)(^|[;|&]\s*|\b(?:if|elif|while|until|then|do)\s+|!\s+)\(\([^\n]*?\)\)",
+                r"\1 true ",
+                body,
+            )
             body = re.sub(r"\d*>&\d+|&>>?|>&\d+", " ", body)
             return re.split(r"\n|&&|\|\||[;|&()]", body)
 
@@ -2679,18 +2908,51 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 "are rejected regardless of invocation form, INV-08)"
             )
 
-        # Every cargo install (any workflow, any toolchain selector) must pin
-        # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
-        # are moving references.
-        for m in re.finditer(r"(?<![A-Za-z0-9_])cargo\s+(?:\+\S+\s+)?install\b([^\n;|&]*)", text):
-            args = m.group(1)
+        # `cargo` is allowlisted to `--rev` SHA-pinned `cargo install
+        # --locked` (plus version/help flags): `cargo run`/`script`/`build`
+        # and every other subcommand execute or fetch outside the pinned
+        # form, a `+stable`/`+nightly` toolchain selector is a moving
+        # channel (only an exact `+x.y.z` selector may run), and an install
+        # without `--locked` leaves dependency resolution unpinned.
+        # --branch/--tag are moving references (INV-08).
+        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])cargo(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+            toks = m.group(1).split()
+            idx = 0
+            if idx < len(toks) and toks[idx].startswith("+"):
+                selector = toks[idx][1:]
+                if not re.fullmatch(r"\d+\.\d+\.\d+", selector):
+                    errors.append(
+                        f"{rel}: cargo toolchain selector `+{selector}` must pin an exact "
+                        "x.y.z toolchain version (moving channel is forbidden, INV-08)"
+                    )
+                idx += 1
+            while idx < len(toks) and toks[idx] in (
+                "--verbose", "-v", "--quiet", "-q", "--help", "-h",
+                "--version", "-V", "--frozen", "--locked", "--offline",
+            ):
+                idx += 1
+            if idx >= len(toks):
+                continue
+            sub = toks[idx]
+            args = " ".join(toks[idx + 1:])
+            if sub != "install":
+                errors.append(
+                    f"{rel}: `cargo {sub}` is not in the pinned allowlist "
+                    "(only --rev SHA-pinned `cargo install --locked` may run, INV-08)"
+                )
+                continue
             rev_m = re.search(r"--rev(?:=|\s+)(\S+)", args)
             if "--branch" in args or "--tag" in args or not rev_m or not (
                 rev_m.group(1) == "${KLAW_LEAN4_REV}" or FULL_SHA_RE.fullmatch(rev_m.group(1))
             ):
                 errors.append(
                     f"{rel}: every `cargo install` must pin --rev to a 40-char commit SHA "
-                    f"(or ${{KLAW_LEAN4_REV}} in guide-pdf.yml); got `cargo install{args.strip()}`"
+                    f"(or ${{KLAW_LEAN4_REV}} in guide-pdf.yml); got `cargo install {args}`"
+                )
+            if "--locked" not in toks[idx + 1:]:
+                errors.append(
+                    f"{rel}: every `cargo install` must pass `--locked` "
+                    f"(unpinned dependency resolution is forbidden, INV-08); got `cargo install {args}`"
                 )
         if re.search(r"--branch(?:=|\s)", text):
             errors.append(f"{rel}: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
@@ -5961,6 +6223,69 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "not in the pinned allowlist",
         )
 
+        # 27. Round-15 gate bypasses (independent re-verification A/Gemini on
+        # ccba2c6): JS manager denylist gaps (package-argument `pnpm i`,
+        # bare `pnpm`/`yarn install`, npm aliases, unknown value options,
+        # flag-leading `corepack`, `pnpm env --global use`), allowed-tool
+        # detail gates (`docker image pull`, rustup component/target/self
+        # and flag-leading forms, cargo selector/run/unlocked install,
+        # `npx --call`), and quoted heredoc/`[[` erasure hiding the next
+        # command line. Managers/rustup/cargo are now subcommand-allowlisted
+        # and quoted shell metacharacters are masked as literal text.
+        for r15_case, r15_cmd, r15_expect in (
+            ("pnpm_i_pkg", "pnpm i some-pkg", "pnpm i"),
+            ("pnpm_install_pkg", "pnpm install some-pkg", "pnpm install"),
+            ("pnpm_install_bare", "pnpm install", "pnpm install"),
+            ("yarn_install_bare", "yarn install", "yarn install"),
+            ("pnpm_fetch", "pnpm fetch", "pnpm fetch"),
+            ("npm_alias_isntall", "npm isntall some-pkg", "npm isntall"),
+            ("npm_alias_in", "npm in some-pkg", "npm in"),
+            ("npm_unknown_value_opt", "npm --audit-level moderate install some-pkg", "npm"),
+            ("pnpm_store_dir_add", "pnpm --store-dir /tmp/store add some-pkg", "pnpm add"),
+            ("yarn_mutex_add", "yarn --mutex network add some-pkg", "yarn add"),
+            ("corepack_flag_prepare", "corepack --install-directory /tmp prepare yarn@stable --activate", "corepack prepare"),
+            ("pnpm_env_flag_use", "pnpm env --global use lts", "pnpm env use"),
+            ("docker_image_pull", "docker image pull alpine:latest", "must be pinned by @sha256"),
+            ("podman_image_pull", "podman image pull alpine", "must be pinned by @sha256"),
+            ("rustup_component_add", "rustup component add clippy", "rustup component add"),
+            ("rustup_target_add", "rustup target add wasm32-unknown-unknown", "rustup target add"),
+            ("rustup_self_update", "rustup self update", "rustup self"),
+            ("rustup_flag_toolchain", "rustup --verbose toolchain install stable", "rustup toolchain install"),
+            ("rustup_flag_default", "rustup --verbose default stable", "rustup default"),
+            ("cargo_stable_selector", "cargo +stable build", "cargo toolchain selector"),
+            ("cargo_run", "cargo run --bin evil", "cargo run"),
+            ("cargo_script", "cargo script evil.rs", "cargo script"),
+            ("cargo_install_unlocked", "cargo install --git https://example.com/x --rev " + "a" * 40 + " some-tool", "cargo install"),
+            ("npx_call", "npx --call=frobnicate playwright", "npx --call"),
+        ):
+            expect_fail(
+                f"neg_wf_r15_{r15_case}",
+                wf_append(f"      - run: {r15_cmd}\n", fname="ci.yml"),
+                r15_expect,
+            )
+        expect_fail(
+            "neg_wf_r15_quoted_heredoc_erasure",
+            wf_append(
+                "      - run: |\n"
+                "          echo \"<<true\"\n"
+                "          frobnicate evil\n"
+                "          true\n",
+                fname="ci.yml",
+            ),
+            "not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_r15_quoted_bracket_erasure",
+            wf_append(
+                "      - run: |\n"
+                "          echo \"[[\"\n"
+                "          frobnicate evil\n"
+                "          echo \"]]\"\n",
+                fname="ci.yml",
+            ),
+            "not in the pinned allowlist",
+        )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -6190,6 +6515,30 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "          cp -a docs/guide/README.md out/\n"
                 "          sha256sum out/README.md\n"
                 "          test -s out/README.md\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r15_lockfile_installs_and_exact_forms",
+            wf_append(
+                "      - run: |\n"
+                "          npm ci --no-audit --no-fund\n"
+                "          pnpm i --frozen-lockfile\n"
+                "          yarn install --frozen-lockfile\n"
+                "          pnpm env --global use 22.11.0\n"
+                "          docker image pull alpine@sha256:" + "e" * 64 + "\n"
+                "          rustup default 1.100.1\n"
+                "          rustup toolchain list\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r15_quoted_delimiters_are_literal",
+            wf_append(
+                "      - run: |\n"
+                "          echo \"a; b\"\n"
+                "          echo \"a | b\"\n"
+                "          grep -F \"a;b\" docs/guide/README.md\n",
                 fname="ci.yml",
             ),
         )
