@@ -800,6 +800,39 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
             f"must stay the fixed non-routing set {allowed_cmp}; found {found_cmp} "
             "(an extra comparison could route code points that header.tex does not)"
         )
+    # Indirect `cp` routing must not evade the comparison accounting above:
+    # an anonymous predicate applied to `cp` (`(function(x) return x == N
+    # end)(cp)`), arithmetic on `cp` (`(cp - N) == 0`), an inline table
+    # literal indexed by `cp` (`({[N]=true})[cp]`), or a plain alias
+    # (`local x = cp`) would each route code points header.tex does not.
+    # The only anonymous function in the file is the pinned pandoc walker
+    # callback `Code = function(c)`.
+    anon_fns = len(re.findall(r"(?<![A-Za-z0-9_])function\s*\(", helper_or_sym))
+    pinned_anon = len(re.findall(r"(?<![A-Za-z0-9_])Code\s*=\s*function\s*\(\s*c\s*\)", helper_or_sym))
+    if anon_fns != pinned_anon:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: anonymous `function(...)` expressions are forbidden "
+            "except the pinned `Code = function(c)` walker callback "
+            "(an anonymous predicate applied to `cp` could route code points that header.tex does not)"
+        )
+    if re.search(
+        r"(?<![A-Za-z0-9_])cp\s*[-+*/%^]|[0-9]\s*[-+*/%^]\s*\(?\s*cp(?![A-Za-z0-9_])",
+        helper_or_sym,
+    ):
+        errors.append(
+            "docs/guide/tools/codeblock.lua: arithmetic on `cp` outside the pinned helpers/`is_sym` "
+            "is forbidden (e.g. `(cp - N) == 0` could route code points that header.tex does not)"
+        )
+    if re.search(r"\}\s*\)*\s*\[\s*cp\s*\]", helper_or_sym):
+        errors.append(
+            "docs/guide/tools/codeblock.lua: an inline table literal indexed by `cp` "
+            "(e.g. `({[N]=true})[cp]`) is forbidden outside the pinned helpers/`is_sym`"
+        )
+    if re.search(r"(?<![A-Za-z0-9_])local\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*cp(?![A-Za-z0-9_])", helper_or_sym):
+        errors.append(
+            "docs/guide/tools/codeblock.lua: aliasing `cp` (`local x = cp`) outside the pinned "
+            "helpers/`is_sym` is forbidden (comparisons on the alias would evade the accounting)"
+        )
 
     # The exclusion helpers are declarative range disjunctions and must stay
     # disjoint from the symbol set: an overlapping helper range would make
@@ -1114,6 +1147,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])uvx(?![A-Za-z0-9_])", "uvx (unpinned tool run)"),
             (r"(?<![A-Za-z0-9_])uv\s+tool\s+(?:run|install)\b", "uv tool run/install"),
             (r"(?<![A-Za-z0-9_])rustup\s+toolchain\s+(?:install|add)\b", "rustup toolchain install/add (unpinned toolchain)"),
+            (r"(?<![A-Za-z0-9_])rustup\s+(?:default|update|override)\b", "rustup default/update/override (moving toolchain)"),
             (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
         ):
             if re.search(pat, text):
@@ -1157,7 +1191,9 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # rejected. Clone/fetch/checkout/remote keep their pinned forms and other
         # ref-taking porcelain (reset/restore/merge/rebase/cherry-pick/worktree/
         # stash/clean/apply/branch/tag/pull/switch/submodule) is forbidden.
-        git_value_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+        # `--exec-path` is deliberately not allowlisted: it redirects git to
+        # arbitrary helper binaries, i.e. unpinned code execution (INV-08).
+        git_value_opts = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
         git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
         for gm in re.finditer(r"(?<![A-Za-z0-9_.-])git\b", text):
             rest = text[gm.end():]
@@ -1305,7 +1341,13 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             inputs = parse_flow_mapping(with_raw) if with_raw.strip().startswith("{") else {}
             return ref, inputs
         # Block mapping step: content of `- ` on the first line, following lines indented.
-        base = len(first) - len(first.lstrip()) + 2
+        # A bare `-` line puts the mapping on the following lines; its base
+        # indent is that of the first non-empty following line.
+        if content.strip():
+            base = len(first) - len(first.lstrip()) + 2
+        else:
+            following = [ln for ln in item_lines[1:] if ln.strip()]
+            base = (len(following[0]) - len(following[0].lstrip())) if following else dash_col + 2
         entries: list[tuple[int, str]] = [(base, content)]
         for ln in item_lines[1:]:
             if not ln.strip():
@@ -1359,7 +1401,9 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         i = 0
         while i < n:
             line = lines[i]
-            dm = re.match(r"^(\s*)-\s+(.*)$", line)
+            # A bare `-` line is also a step item: its mapping (`uses:` /
+            # `with:`) sits on the following indented lines.
+            dm = re.match(r"^(\s*)-(?:\s+(.*))?\s*$", line)
             if not dm:
                 i += 1
                 continue
@@ -2546,6 +2590,68 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "neg_wf_cargo_binstall",
             wf_append("      - run: cargo binstall ripgrep\n", fname="ci.yml"),
             "cargo binstall (unpinned binary install)",
+        )
+        # 18. Round-6 gate bypasses: bare-dash step items, indirect Lua `cp`
+        # routing (anonymous predicate / inline table / arithmetic), and
+        # moving rustup channels plus git `--exec-path` helper redirection.
+        expect_fail(
+            "neg_wf_bare_dash_step_ref",
+            wf_append(
+                "      -\n"
+                "        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+                "        with:\n"
+                "          repository: klaw-lean4/klaw-lean4\n"
+                "          ref: develop\n",
+                fname="ci.yml",
+            ),
+            "with.ref `develop` must pin",
+        )
+        for case_name, probe, expect in (
+            (
+                "neg_lua_anon_predicate_cp",
+                "(function(x) return x == 9731 end)(cp)",
+                "anonymous `function(...)` expressions are forbidden",
+            ),
+            (
+                "neg_lua_inline_table_cp",
+                "({[9731]=true})[cp]",
+                "inline table literal indexed by `cp`",
+            ),
+            (
+                "neg_lua_cp_arithmetic",
+                "(cp - 9731) == 0",
+                "arithmetic on `cp`",
+            ),
+        ):
+            expect_fail(
+                case_name,
+                lambda d, probe=probe: (d / "docs/guide/tools/codeblock.lua").write_text(
+                    (d / "docs/guide/tools/codeblock.lua")
+                    .read_text(encoding="utf-8")
+                    .replace(
+                        "    elseif is_sym(cp) then\n      c = \"sym\"",
+                        f"    elseif {probe} then\n      c = \"sym\"\n"
+                        "    elseif is_sym(cp) then\n      c = \"sym\"",
+                        1,
+                    ),
+                    encoding="utf-8",
+                ),
+                expect,
+            )
+        expect_fail(
+            "neg_wf_rustup_default_stable",
+            wf_append("      - run: rustup default stable\n", fname="ci.yml"),
+            "rustup default/update/override (moving toolchain)",
+        )
+        expect_fail(
+            "neg_wf_rustup_update_stable",
+            wf_append("      - run: rustup update stable\n", fname="ci.yml"),
+            "rustup default/update/override (moving toolchain)",
+        )
+        expect_fail(
+            "neg_wf_git_exec_path",
+            wf_append("      - run: git --exec-path=/evil status\n", fname="ci.yml"),
+            "git global option `--exec-path=/evil` is not allowed",
         )
 
     return failures
