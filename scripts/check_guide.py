@@ -2078,17 +2078,30 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         "```text\n"
         "```\n"
     )
-    # Raw TeX box probes for the standalone font-usage compile: \showbox records
-    # the actual font selected for each macro/routing path in the XeLaTeX log
-    # (catches macro redefinitions that leave the static set unchanged; INV-10).
-    font_probe_md = sample_md + (
+    # Minimal raw TeX probes for the standalone font-usage compile. A spy header
+    # loaded after header.tex wraps the font family switches and logs the actual
+    # \fontname\font for each macro/routing path (catches macro redefinitions
+    # that leave the static parity set unchanged; INV-03/INV-10).
+    font_probe_md = (
         "```{=latex}\n"
-        "\\typeout{GUIDE-PDF-BOX-START:gsym}\\setbox0=\\hbox{\\gsym{·}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gsym}\n"
-        "\\typeout{GUIDE-PDF-BOX-START:gmsym}\\setbox0=\\hbox{\\gmsym{·}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gmsym}\n"
-        "\\typeout{GUIDE-PDF-BOX-START:gmhan}\\setbox0=\\hbox{\\gmhan{가}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gmhan}\n"
-        "\\typeout{GUIDE-PDF-BOX-START:interchar}\\setbox0=\\hbox{·}\\showbox0\\typeout{GUIDE-PDF-BOX-END:interchar}\n"
+        "\\makeatletter\n"
+        "\\def\\guide@spy@tag{gsym}\\setbox0=\\hbox{\\gsym{·}}\n"
+        "\\def\\guide@spy@tag{gmsym}\\setbox0=\\hbox{\\gmsym{·}}\n"
+        "\\def\\guide@spy@tag{gmhan}\\setbox0=\\hbox{\\gmhan{가}}\n"
+        "\\def\\guide@spy@tag{interchar}\\setbox0=\\hbox{·}\n"
+        "\\makeatother\n"
         "```\n"
     )
+    font_spy_tex = r"""\makeatletter
+\let\guide@orig@guidesymfont\guidesymfont
+\let\guide@orig@guidesymmono\guidesymmono
+\let\guide@orig@guidehanmono\guidehanmono
+\def\guide@spy@tag{}
+\def\guidesymfont{\guide@orig@guidesymfont\typeout{GUIDE-FONT-SPY:\guide@spy@tag=\fontname\font}}
+\def\guidesymmono{\guide@orig@guidesymmono\typeout{GUIDE-FONT-SPY:\guide@spy@tag=\fontname\font}}
+\def\guidehanmono{\guide@orig@guidehanmono\typeout{GUIDE-FONT-SPY:\guide@spy@tag=\fontname\font}}
+\makeatother
+"""
 
     with tempfile.TemporaryDirectory() as td_str:
         td = pathlib.Path(td_str)
@@ -2165,9 +2178,12 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         if pos_res.returncode != 0 or not out_pdf.is_file():
             errors.append(f"Positive XeLaTeX compile failed: {pos_res.stderr.strip()}")
 
-        # Actual font usage assertion via a standalone XeLaTeX run and \showbox
-        # output recorded between markers (the pandoc temp log is not retained).
+        # Actual font usage assertion via a standalone XeLaTeX run and a post-header
+        # spy file that logs the real font family selected by each macro (the
+        # pandoc temp log is not retained).
         font_tex = td / "font_probe.tex"
+        font_spy_file = td / "font_spy.tex"
+        font_spy_file.write_text(font_spy_tex, encoding="utf-8")
         font_gen = subprocess.run(
             [
                 pandoc,
@@ -2180,13 +2196,12 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
                 "documentclass=report",
                 "-V",
                 "colorlinks=true",
-                "--toc",
                 "-H",
                 str(pre_file),
                 "-H",
                 str(header_path),
-                "--lua-filter",
-                str(lua_path),
+                "-H",
+                str(font_spy_file),
                 "-o",
                 str(font_tex),
             ],
@@ -2216,20 +2231,18 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
                     ("gmhan", ("noto", "mono", "cjk"), ()),
                     ("interchar", ("dejavusans",), ("dejavusansmono",)),
                 ):
-                    box_match = re.search(
-                        rf"GUIDE-PDF-BOX-START:{tag}(.*?)GUIDE-PDF-BOX-END:{tag}",
-                        log_text,
-                        flags=re.DOTALL,
+                    matches = re.findall(
+                        rf"GUIDE-FONT-SPY:{tag}=([^\r\n]+)", log_text
                     )
-                    if not box_match:
-                        errors.append(f"Font probe box log missing for `{tag}` (macro not executed?)")
+                    if not matches:
+                        errors.append(f"Font probe log missing for `{tag}` (macro did not switch font)")
                         continue
-                    compact_box = "".join(box_match.group(1).split()).lower()
+                    compact_box = "".join(matches[-1].split()).lower()
                     missing_fonts = [frag for frag in required if frag not in compact_box]
                     if missing_fonts or any(frag in compact_box for frag in forbidden):
                         errors.append(
                             f"Font probe `{tag}` did not typeset in expected font family "
-                            f"(missing {missing_fonts}; showbox: {compact_box[:300]!r})"
+                            f"(missing {missing_fonts}; actual font: {compact_box[:200]!r})"
                         )
 
 
