@@ -11,11 +11,9 @@ sources:
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
-  - scripts/check_runner.sh
   - crates/klaw-audit/src/main.rs
   - crates/klaw-check/src/lib.rs
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
 keywords:
   - 신뢰 기반
   - TCB
@@ -118,7 +116,7 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 8 | `-- REVIEW` 태그마다 `#이슈번호`가 있는지 검사 |
 | 9 | Lean 경고 수집 (`lean/.lake/warnings.txt`) |
 
-여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh`의 재검사는 `--fresh` 없이 우리 모듈만 커널에 다시 넣습니다. `AuditCmd.lean`이 `import Lean`을 하므로 `--fresh`는 Lean 라이브러리 전체를 처음부터 다시 넣어 약 100초가 걸리기 때문입니다. 툴체인의 Init·Lean `.olean`까지 다시 넣는 `--fresh` 재검사는 CI가 PR마다 합니다. 서버에서도 하려면 `LAKE_GATE_FRESH=1 bash scripts/check.sh`로 돌립니다. 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)은 커널·감사 반례 시험으로 고정되어 다시 돌아오지 못하게 막으며, `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 빌드 게이트와 검사 실행기의 실패 감지를 변이 시험으로 확인합니다.
+여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh`의 재검사는 `--fresh` 없이 우리 모듈만 커널에 다시 넣습니다. `AuditCmd.lean`이 `import Lean`을 하므로 `--fresh`는 Lean 라이브러리 전체를 처음부터 다시 넣어 약 100초가 걸리기 때문입니다. 툴체인의 Init·Lean `.olean`까지 다시 넣는 `--fresh` 재검사는 CI가 PR마다 합니다. 서버에서도 하려면 `LAKE_GATE_FRESH=1 bash scripts/check.sh`로 돌립니다. 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)은 커널·감사 반례 시험으로 고정되어 다시 돌아오지 못하게 막으며, `tests/test_check_gate.sh`는 빌드 게이트의 실패 감지를 변이 시험으로 확인합니다.
 
 ## 정리
 

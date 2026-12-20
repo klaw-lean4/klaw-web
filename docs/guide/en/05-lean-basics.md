@@ -12,10 +12,8 @@ sources:
   - lean/lakefile.toml
   - lean/lean-toolchain
   - scripts/check.sh
-  - scripts/check_runner.sh
   - scripts/lake_gate.sh
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
   - docs/RIGOR.md
 keywords:
   - Lean 4
@@ -66,7 +64,7 @@ Checking `2^n` truth assignments (`consistent_of_check`) works up to 12 atoms (`
 1. **Token scan** (step 1): forbids `sorry`, `admit`, `native_decide`, `+native`, `axiom`, `implemented_by`, `@[extern`, `unsafe`, `debug.skipKernelTC`, `ofReduceBool`, `sorryAx`, `partial def/instance/theorem/abbrev`, and `Lean.trustCompiler` in Lean sources and Python generators, and restricts `opaque` to `Core/OpenTexture.lean` (step 2).
 2. **Semantic axiom audit** (`lean/KLawC/AuditCmd.lean`, `Audit.lean`): `#audit_axioms` inspects every declaration in `KLawC` (including `private` ones) and fails the build if any declaration uses an axiom outside Lean's three standard axioms: `propext`, `Classical.choice`, and `Quot.sound`.
 
-`scripts/check.sh` does not trust a log line alone: the shared `scripts/lake_gate.sh` checks the process exit code, build-completion marker, errors/`sorry`, and axiom-audit results. The primary generated sample is rechecked with `leanchecker --fresh`; CI's separate `kernel-replay` job rechecks the full original kernel. `tests/test_check_gate.sh` and `tests/test_check_runner.sh` exercise failure detection in the gate and check runner.
+`scripts/check.sh` does not trust a log line alone: the shared `scripts/lake_gate.sh` checks the process exit code, build-completion marker, errors/`sorry`, and axiom-audit results. The primary generated sample is rechecked with `leanchecker --fresh`; CI's separate `kernel-replay` job rechecks the full original kernel. `tests/test_check_gate.sh` exercises failure detection in the gate.
 
 ## 7. What Lean Does NOT Guarantee
 
