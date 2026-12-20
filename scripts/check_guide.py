@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import pathlib
 import re
@@ -53,6 +54,10 @@ CHAPTER_FILE_RE = re.compile(r"^(\d{2})-([a-z0-9-]+)\.md$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# Structural SHA-256 pins over codeblock.lua / header.tex with only their declarative symbol data
+# tables/lines masked. Any change outside those data entries requires updating the pin after review.
+LUA_STRUCTURE_SHA256 = "2cbe68bd47a8b5622b8548efa432282722f47a092ee3963c35db13e0f0760761"
+TEX_STRUCTURE_SHA256 = "51a4ac7a62ac630e307cd54d926d9e3ba5c3e42f7a36d9da363b496f84208243"
 FM_ITEM_RE = re.compile(r"^\s+-\s+(.*)$")
 FM_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
 FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
@@ -666,6 +671,64 @@ def _strip_lua_comments(lua: str) -> str:
     return "".join(out)
 
 
+def _canonical_lua_structure(lua: str) -> str:
+    """Return codeblock.lua with only the declarative SYM_SINGLE/SYM_RANGES bodies masked.
+
+    The table bodies are validated separately as pure data entries; hashing this
+    canonical form pins every other token (routing, tex_escape map, BREAK_AFTER,
+    function bodies, assignments, multiline constructs, comments) to one reviewed
+    template, so line-oriented blacklists cannot be bypassed (INV-03/INV-10).
+    """
+    text = lua.replace("\r\n", "\n")
+    spans: list[tuple[int, int, str]] = []
+    for marker, pat in (
+        ("<SYM_SINGLE_DATA>", r"local\s+SYM_SINGLE\s*=\s*\{(.*?)\}"),
+        ("<SYM_RANGES_DATA>", r"local\s+SYM_RANGES\s*=\s*\{(.*?)\n\}"),
+    ):
+        matches = list(re.finditer(pat, text, flags=re.DOTALL))
+        if len(matches) == 1:
+            m = matches[0]
+            spans.append((m.start(1), m.end(1), marker))
+    for start, end, marker in sorted(spans, reverse=True):
+        text = text[:start] + marker + text[end:]
+    return text
+
+
+def _validate_lua_table_body(body: str, entry_pattern: str, label: str, errors: list[str]) -> None:
+    stripped = re.sub(r"--[^\n]*", "", body)
+    if not re.fullmatch(rf"(?:\s*{entry_pattern}\s*,?\s*)*", stripped):
+        errors.append(
+            f"docs/guide/tools/codeblock.lua: `{label}` body may contain only pinned declarative "
+            "data entries (no expressions, calls, or executable tokens)"
+        )
+
+
+def _canonical_tex_structure(header: str) -> str:
+    """Return header.tex with only the canonical per-code-point routing data lines masked.
+
+    Every other byte is pinned by SHA-256, so macro redefinitions (`\\gsym`,
+    `\\guidesymfont`, `\\XeTeXinterchartokenstate`, `\\catcode`, ...) cannot alter
+    actual typesetting while the parity set stays equal (INV-03/INV-10).
+    """
+    text = header.replace("\r\n", "\n")
+    loop_line_re = re.compile(
+        r'^\s*\\@tempcnta\s*=\s*"[0-9A-Fa-f]+\s+\\loop\s+'
+        r"\\XeTeXcharclass\\@tempcnta=\\guidesymclass\s+"
+        r'\\ifnum\\@tempcnta<"[0-9A-Fa-f]+\s+'
+        r"\\advance\\@tempcnta by 1\s+\\repeat\s*$"
+    )
+    single_line_re = re.compile(r'^\s*\\XeTeXcharclass\s*"?[0-9A-Fa-f]+\s*=\s*\\guidesymclass\s*$')
+    out: list[str] = []
+    for line in text.split("\n"):
+        # Symbol data lines are validated by the canonical parsers/parity check and
+        # dropped from the structural hash, so adding/removing legitimate routing
+        # entries does not alter the pinned skeleton while any other token does.
+        if loop_line_re.match(line) or single_line_re.match(line):
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def _lua_helper_intervals(code: str, name: str, errors: list[str]) -> list[tuple[int, int]]:
     """Parse a classification helper as a pure disjunction of hex ranges.
 
@@ -721,6 +784,9 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
         for m in singles:
             cp = int(m.group(1), 16)
             intervals.append((cp, cp))
+        _validate_lua_table_body(
+            m_single.group(1), r"\[\s*0x[0-9A-Fa-f]+\s*\]\s*=\s*true", "SYM_SINGLE", errors
+        )
 
     m_ranges = re.search(r"local\s+SYM_RANGES\s*=\s*\{(.*?)\n\}", lua, flags=re.DOTALL)
     if not m_ranges:
@@ -738,6 +804,9 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
             if lo > hi:
                 errors.append(f"docs/guide/tools/codeblock.lua: inverted SYM_RANGES entry 0x{lo:04X}..0x{hi:04X}")
             intervals.append((lo, hi))
+        _validate_lua_table_body(
+            m_ranges.group(1), r"\{\s*0x[0-9A-Fa-f]+\s*,\s*0x[0-9A-Fa-f]+\s*\}", "SYM_RANGES", errors
+        )
 
     # The tables must be declarative and unaliased: every code occurrence of
     # each table name is accounted for (declaration plus the pinned `is_sym`
@@ -1040,6 +1109,14 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
                 f"({len(overlap)} cps, e.g. U+{overlap[0]:04X}); Lua/TeX routing would diverge"
             )
 
+    lua_structure_hash = hashlib.sha256(_canonical_lua_structure(lua).encode("utf-8")).hexdigest()
+    if lua_structure_hash != LUA_STRUCTURE_SHA256:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: text outside the declarative SYM_SINGLE/SYM_RANGES "
+            "data tables differs from the pinned canonical structure (SHA-256 mismatch; update "
+            "LUA_STRUCTURE_SHA256 only after review)"
+        )
+
     return normalize_intervals(intervals)
 
 
@@ -1143,6 +1220,13 @@ def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, i
             )
     if not intervals:
         errors.append("docs/guide/tools/header.tex: found 0 `\\guidesymclass` character mappings")
+    tex_structure_hash = hashlib.sha256(_canonical_tex_structure(header).encode("utf-8")).hexdigest()
+    if tex_structure_hash != TEX_STRUCTURE_SHA256:
+        errors.append(
+            "docs/guide/tools/header.tex: text outside the pinned symbol-routing data lines "
+            "differs from the pinned canonical structure (SHA-256 mismatch; update "
+            "TEX_STRUCTURE_SHA256 only after review)"
+        )
     return normalize_intervals(intervals)
 
 
@@ -1315,9 +1399,25 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
     if not wf_files:
         errors.append(".github/workflows: no workflow files found (action pinning gate cannot run)")
 
+    def _decode_yaml_escapes(text: str) -> str:
+        """Decode YAML double-quoted escapes so `GIT\\u005fEXEC_PATH` is seen as `GIT_EXEC_PATH`."""
+        def repl(match: re.Match[str]) -> str:
+            digits = match.group(1) or match.group(2) or match.group(3)
+            try:
+                cp = int(digits, 16)
+            except (TypeError, ValueError):
+                return match.group(0)
+            if cp == 0 or cp > 0x10FFFF:
+                return match.group(0)
+            return chr(cp)
+        return re.sub(
+            r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2}))", repl, text
+        )
+
     def normalize_cmd_text(text: str) -> str:
         text = _strip_yaml_comments(text)
         text = re.sub(r"\\\n\s*", " ", text)  # fold shell line continuations
+        text = _decode_yaml_escapes(text)
         return text.replace('"', "").replace("'", "")
 
     def check_commands(text: str, rel: str) -> None:
@@ -1329,6 +1429,139 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 f"{rel}: dangerous git environment variable `{gm.group(0)}` is forbidden "
                 "(git config/exec-path injection, INV-08)"
             )
+        # Other environment variables that redirect tool/library resolution or
+        # code loading when injected into `env:` or the shell (INV-08).
+        for env_name in (
+            "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "NODE_OPTIONS", "NODE_PATH",
+            "HOME", "RUSTC_WRAPPER", "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC_WRAPPER",
+            "PYTHONPATH", "PYTHONHOME", "BASH_ENV", "SHELL", "IFS", "CDPATH", "GLOBIGNORE",
+            "PROMPT_COMMAND", "ENV",
+        ):
+            if re.search(rf"(?<![A-Za-z0-9_]){env_name}\s*(?:=|:)", text):
+                errors.append(
+                    f"{rel}: dangerous environment variable `{env_name}` assignment/definition is forbidden (INV-08)"
+                )
+        for gh_env in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH"):
+            if re.search(rf"(?<![A-Za-z0-9_]){gh_env}(?![A-Za-z0-9_])", text):
+                errors.append(
+                    f"{rel}: `{gh_env}` environment-file access is forbidden in workflows (env injection, INV-08)"
+                )
+        if re.search(r"(?<![A-Za-z0-9_])export\s+", text):
+            errors.append(f"{rel}: `export` is forbidden in workflows (environment injection, INV-08)")
+        # Only the pinned top-level `env:` block in guide-pdf.yml may define
+        # environment variables; job/step `env:` and other keys are rejected.
+        nlines = text.splitlines()
+        for i, line in enumerate(nlines):
+            em = re.match(r"^(\s*)(?:-\s*)?env\s*:\s*(.*)$", line)
+            if not em:
+                continue
+            indent = len(em.group(1))
+            rest = em.group(2).strip()
+            if indent != 0 or rel != ".github/workflows/guide-pdf.yml":
+                errors.append(
+                    f"{rel}: `env:` is only allowed as the pinned top-level KLAW_*_REV block in "
+                    f"guide-pdf.yml (found at line {i + 1}, INV-08)"
+                )
+                continue
+            if rest:
+                errors.append(
+                    f"{rel}: top-level `env:` must use a block mapping of the four pinned KLAW_*_REV entries"
+                )
+            j = i + 1
+            while j < len(nlines):
+                nxt = nlines[j]
+                if nxt.strip() and (len(nxt) - len(nxt.lstrip())) == 0:
+                    break
+                km = re.match(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\S?", nxt)
+                if km and km.group(1) not in rev_vars:
+                    errors.append(
+                        f"{rel}: top-level env key `{km.group(1)}` is not one of the pinned "
+                        "KLAW_*_REV variables (INV-08)"
+                    )
+                j += 1
+        # Shell command substitution and variable references are pinned to the
+        # reviewed forms; indirect names/env composition (`G=GIT_; export
+        # ${G}EXEC_PATH`, `C=-c; git $C`, `P=pnpm; ${P:-pn}pm dlx`) are rejected.
+        yaml_expr_free = re.sub(r"\$\{\{[^}]*\}\}", "", text)
+        allowed_cmd_subst = "$(git -C ${dest} rev-parse HEAD)"
+        for cm in re.finditer(r"\$\([^)]*\)", yaml_expr_free):
+            if cm.group(0) != allowed_cmd_subst:
+                errors.append(
+                    f"{rel}: command substitution `{cm.group(0)}` is not allowed in workflows "
+                    f"(only `{allowed_cmd_subst}`; INV-08)"
+                )
+        if "$(" in yaml_expr_free.replace(allowed_cmd_subst, ""):
+            errors.append(f"{rel}: unpinned command substitution is forbidden in workflows (INV-08)")
+        allowed_shell_vars = {"repo", "rev", "dest", "actual", "f", "PWD", "GITHUB_SHA", *rev_vars}
+        for vm in re.finditer(r"\$\{([^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", yaml_expr_free):
+            if vm.group(2) is not None:
+                name = vm.group(2)
+                if name not in allowed_shell_vars:
+                    errors.append(
+                        f"{rel}: shell variable expansion `${name}` is not in the pinned allowlist (INV-08)"
+                    )
+                continue
+            inner = vm.group(1)
+            om = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(.*)", inner, flags=re.DOTALL)
+            if not om:
+                errors.append(
+                    f"{rel}: shell expansion `${{{inner}}}` is not in the pinned allowlist (INV-08)"
+                )
+                continue
+            name, op = om.group(1), om.group(2)
+            if op == "":
+                if name not in allowed_shell_vars:
+                    errors.append(
+                        f"{rel}: shell variable expansion `${{{name}}}` is not in the pinned allowlist (INV-08)"
+                    )
+            elif name == "spec" and op in ("%%:*", "#*:"):
+                pass
+            else:
+                errors.append(
+                    f"{rel}: shell expansion `${{{inner}}}` is not in the pinned allowlist (INV-08)"
+                )
+        # Shell variable assignments must be the exact pinned lines in
+        # guide-pdf.yml; indirect carriers (`G=GIT_`, `C=-c`, `P=pnpm`,
+        # `rev=-c` in another workflow) are rejected (INV-08).
+        pinned_assign_lines = {
+            "rev=${spec#*:}",
+            "repo=${spec%%:*}",
+            "dest=/tmp/klaw-siblings/${repo}",
+            "actual=$(git -C ${dest} rev-parse HEAD)",
+            "run: RUSTFLAGS= cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+            "--rev ${KLAW_LEAN4_REV} klaw-tools --locked",
+        }
+        for am in re.finditer(r"(^|[\s;|&(])([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", text, flags=re.MULTILINE):
+            assigned = am.group(2)
+            line_start = text.rfind("\n", 0, am.start(2)) + 1
+            line_end = text.find("\n", am.end(2))
+            line = text[line_start: line_end if line_end != -1 else len(text)].strip()
+            if rel == ".github/workflows/guide-pdf.yml" and line in pinned_assign_lines:
+                continue
+            errors.append(
+                f"{rel}: shell variable assignment `{assigned}=` is not in the pinned allowlist (INV-08)"
+            )
+        # `for` loop variables may only be the pinned `spec` (sibling loop) and
+        # `f` (pages verify loop); other loop bindings could reassign pinned locals.
+        for flm in re.finditer(r"(?<![A-Za-z0-9_])for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b", text):
+            if flm.group(1) not in ("spec", "f"):
+                errors.append(
+                    f"{rel}: `for {flm.group(1)} in` loop variable is not in the pinned allowlist (INV-08)"
+                )
+        for shell_builtin in ("read", "mapfile", "readarray", "declare", "typeset", "unset", "let", "alias"):
+            if re.search(
+                rf"(?:^|[\n;|&(]\s*|run:\s*)(?:sudo\s+)?{shell_builtin}\s", text, flags=re.MULTILINE
+            ):
+                errors.append(
+                    f"{rel}: shell builtin `{shell_builtin}` is forbidden in workflows (variable/env mutation, INV-08)"
+                )
+        # A shell variable may never stand in for the command name.
+        for vc in re.finditer(r"(?:^|[;|&(]\s*|run:\s*)(?:sudo\s+)?\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)", yaml_expr_free, flags=re.MULTILINE):
+            if vc.group(1) not in ("PWD", "GITHUB_SHA"):
+                errors.append(
+                    f"{rel}: shell variable `${{{vc.group(1)}}}` cannot be used as a command name (INV-08)"
+                )
+
         # Obfuscated/indirect command execution defeats any pinning gate.
         for pat, label in (
             (r"(?<![A-Za-z0-9_])eval(?![A-Za-z0-9_])", "eval"),
@@ -1341,6 +1574,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])pipx\s+run\b", "pipx run (unpinned tool run)"),
             (r"\bnpm\s+(?:install|i|add)\b", "npm install (use npm ci)"),
             (r"(?<![A-Za-z0-9_])npm\s+exec\b", "npm exec (unpinned remote package)"),
+            (r"(?<![A-Za-z0-9_])npm\s+x\b", "npm x (unpinned remote package)"),
             (r"\b(?:yarn|pnpm)\s+add\b", "yarn/pnpm add"),
             (r"(?<![A-Za-z0-9_])pnpm\b[^\n;|&]*\bdlx\b", "pnpm dlx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])yarn\b[^\n;|&]*\bdlx\b", "yarn dlx (unpinned remote package)"),
@@ -1348,6 +1582,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])bunx(?![A-Za-z0-9_])", "bunx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])uv\s+run\b[^\n;|&]*--with\b", "uv run --with (unpinned dependency fetch)"),
             (r"(?<![A-Za-z0-9_])deno\s+run\b[^\n;|&]*https?://", "deno run remote URL (unpinned remote code)"),
+            (r"(?<![A-Za-z0-9_])deno\s+(?:run|install|add)\b[^\n;|&]*(?:npm:|jsr:)", "deno npm:/jsr: remote package (unpinned remote code)"),
             (r"\bgem\s+install\b", "gem install"),
             (r"\bdotnet\s+tool\s+install\b", "dotnet tool install"),
             (r"\bgo\s+install\b", "go install"),
@@ -1412,8 +1647,8 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # Clone/fetch/checkout/remote keep their pinned forms and other
         # ref-taking porcelain (reset/restore/merge/rebase/cherry-pick/worktree/
         # stash/clean/apply/branch/tag/pull/switch/submodule/config) is forbidden.
-        git_value_opts = {"-C", "--git-dir", "--work-tree", "--namespace"}
         git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
+        allowed_git_c_targets = {"/tmp/guide-workspace", "${dest}"}
         for gm in re.finditer(r"(?<![A-Za-z0-9_.-])git\b", text):
             rest = text[gm.end():]
             seg = re.split(r"[\n;|&)]", rest, maxsplit=1)[0]
@@ -1424,12 +1659,18 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 t = toks[idx]
                 if not t.startswith("-"):
                     break
-                if t in git_value_opts:
+                if t == "-C":
+                    val = toks[idx + 1] if idx + 1 < len(toks) else ""
+                    if val not in allowed_git_c_targets:
+                        errors.append(
+                            f"{rel}: git -C target `{val}` is not allowed (only /tmp/guide-workspace "
+                            "and ${dest}; INV-08)"
+                        )
                     idx += 2
                     continue
-                if any(t.startswith(o + "=") for o in git_value_opts):
-                    idx += 1
-                    continue
+                if any(t.startswith(o + "=") for o in ("-C",)):
+                    bad_opt = t
+                    break
                 if t in git_flag_opts:
                     idx += 1
                     continue
@@ -1650,8 +1891,52 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             i = j
         return steps
 
+    def _check_version_file(value: str, rel: str, uses_ref: str, key: str) -> None:
+        if value.startswith("/") or ".." in pathlib.PurePosixPath(value).parts:
+            errors.append(
+                f"{rel}: `uses: {uses_ref}` with.{key} `{value}` must be a repository-relative path"
+            )
+            return
+        version_file = root / value
+        if not version_file.is_file():
+            errors.append(
+                f"{rel}: `uses: {uses_ref}` with.{key} `{value}` does not exist"
+            )
+            return
+        content = version_file.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"\d+\.\d+\.\d+", content):
+            errors.append(
+                f"{rel}: `uses: {uses_ref}` with.{key} `{value}` must contain an exact x.y.z version "
+                f"(got `{content}`)"
+            )
+
     def check_step_inputs(raw: str, rel: str) -> None:
+        raw = _decode_yaml_escapes(raw)
         for uses_ref, inputs in workflow_step_inputs(raw):
+            if "checkout" in uses_ref:
+                allowed_checkout_inputs = {
+                    "ref", "repository", "fetch-depth", "persist-credentials",
+                }
+                for key in sorted(inputs):
+                    if key not in allowed_checkout_inputs:
+                        errors.append(
+                            f"{rel}: `uses: {uses_ref}` with.{key} is not allowed for checkout "
+                            "(only ref/repository/fetch-depth/persist-credentials are reviewed; INV-08)"
+                        )
+                if "fetch-depth" in inputs and not re.fullmatch(
+                    r"\d+", _strip_quotes(inputs["fetch-depth"])
+                ):
+                    errors.append(
+                        f"{rel}: `uses: {uses_ref}` with.fetch-depth `{_strip_quotes(inputs['fetch-depth'])}` "
+                        "must be a non-negative integer"
+                    )
+                if "persist-credentials" in inputs and _strip_quotes(
+                    inputs["persist-credentials"]
+                ) not in ("true", "false"):
+                    errors.append(
+                        f"{rel}: `uses: {uses_ref}` with.persist-credentials "
+                        f"`{_strip_quotes(inputs['persist-credentials'])}` must be true or false"
+                    )
             if "ref" in inputs and not checkout_ref_is_pinned(inputs["ref"]):
                 errors.append(
                     f"{rel}: `uses: {uses_ref}` with.ref `{_strip_quotes(inputs['ref'])}` must pin "
@@ -1674,6 +1959,42 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     errors.append(
                         f"{rel}: `uses: {uses_ref}` with.node-version `{nv}` must pin an exact "
                         "numeric version (moving version is forbidden)"
+                    )
+            if "node-version-file" in inputs and "setup-node" in uses_ref:
+                _check_version_file(
+                    _strip_quotes(inputs["node-version-file"]), rel, uses_ref, "node-version-file"
+                )
+            if "python-version" in inputs and "setup-python" in uses_ref:
+                pv = _strip_quotes(inputs["python-version"])
+                if not re.fullmatch(r"\d+\.\d+\.\d+", pv):
+                    errors.append(
+                        f"{rel}: `uses: {uses_ref}` with.python-version `{pv}` must pin an exact "
+                        "numeric x.y.z version (ranges/moving versions are forbidden)"
+                    )
+            if "python-version-file" in inputs and "setup-python" in uses_ref:
+                _check_version_file(
+                    _strip_quotes(inputs["python-version-file"]), rel, uses_ref, "python-version-file"
+                )
+
+    def check_container_refs(raw: str, rel: str) -> None:
+        text = _decode_yaml_escapes(_strip_yaml_comments(raw))
+        for line in text.splitlines():
+            m = re.match(r"^\s*(?:container|image)\s*:\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            val = m.group(1).strip()
+            images: list[str] = []
+            if val.startswith("{"):
+                flow = parse_flow_mapping(val)
+                if "image" in flow:
+                    images.append(_strip_quotes(flow["image"]))
+            else:
+                images.append(_strip_quotes(val))
+            for image in images:
+                if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
+                    errors.append(
+                        f"{rel}: container image `{image}` must be pinned by @sha256:<64-hex> "
+                        "digest (moving tag is forbidden; INV-08)"
                     )
 
     def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
@@ -1718,6 +2039,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             errors.append(f"{rel}: pinned KLAW_*_REV variables may only be defined/used in guide-pdf.yml")
         check_uses(text, rel, frozenset())
         check_step_inputs(raw, rel)
+        check_container_refs(raw, rel)
         check_commands(text, rel)
 
 
@@ -1756,6 +2078,17 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         "```text\n"
         "```\n"
     )
+    # Raw TeX box probes for the standalone font-usage compile: \showbox records
+    # the actual font selected for each macro/routing path in the XeLaTeX log
+    # (catches macro redefinitions that leave the static set unchanged; INV-10).
+    font_probe_md = sample_md + (
+        "```{=latex}\n"
+        "\\typeout{GUIDE-PDF-BOX-START:gsym}\\setbox0=\\hbox{\\gsym{·}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gsym}\n"
+        "\\typeout{GUIDE-PDF-BOX-START:gmsym}\\setbox0=\\hbox{\\gmsym{·}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gmsym}\n"
+        "\\typeout{GUIDE-PDF-BOX-START:gmhan}\\setbox0=\\hbox{\\gmhan{가}}\\showbox0\\typeout{GUIDE-PDF-BOX-END:gmhan}\n"
+        "\\typeout{GUIDE-PDF-BOX-START:interchar}\\setbox0=\\hbox{·}\\showbox0\\typeout{GUIDE-PDF-BOX-END:interchar}\n"
+        "```\n"
+    )
 
     with tempfile.TemporaryDirectory() as td_str:
         td = pathlib.Path(td_str)
@@ -1785,8 +2118,18 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
                 errors.append("Inline Code failed to preserve consecutive spaces (`a ~b`)")
             if "numbers=left,numbersep=6pt,firstnumber=10" not in tex_out:
                 errors.append("CodeBlock failed to preserve `.numberLines` and `startFrom` attributes")
-            if "lean \\gsym{·} Sample.lean" not in tex_out and "lean · Sample.lean" not in tex_out:
-                errors.append("CodeBlock failed to render fence language and title badge")
+            if "lean \\gsym{·} Sample.lean" not in tex_out:
+                errors.append("CodeBlock failed to render fence language and title badge via \\gsym{·}")
+            if "lean · Sample.lean" in tex_out:
+                errors.append("CodeBlock badge emitted plain `·` instead of symbol-font `\\gsym{·}`")
+            for needle, label in (
+                ("\\gmsym{", "CodeBlock symbol run (\\gmsym)"),
+                ("\\gmhan{", "CodeBlock Korean run (\\gmhan)"),
+                ("\\guidesymmono", "inline Code symbol run (\\guidesymmono)"),
+                ("\\guidehanmono", "inline Code Korean run (\\guidehanmono)"),
+            ):
+                if needle not in tex_out:
+                    errors.append(f"PDF filter output missing pinned routing macro for {label}")
             if (
                 "\\begin{Verbatim}[commandchars=\\\\\\{\\},fontsize=\\small,frame=leftline,framerule=0.6pt,rulecolor=\\color{guiderule},xleftmargin=4pt,framesep=6pt]\n\\end{Verbatim}"
                 not in tex_out
@@ -1821,6 +2164,74 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
         )
         if pos_res.returncode != 0 or not out_pdf.is_file():
             errors.append(f"Positive XeLaTeX compile failed: {pos_res.stderr.strip()}")
+
+        # Actual font usage assertion via a standalone XeLaTeX run and \showbox
+        # output recorded between markers (the pandoc temp log is not retained).
+        font_tex = td / "font_probe.tex"
+        font_gen = subprocess.run(
+            [
+                pandoc,
+                "-s",
+                "-f",
+                "markdown",
+                "-t",
+                "latex",
+                "-V",
+                "documentclass=report",
+                "-V",
+                "colorlinks=true",
+                "--toc",
+                "-H",
+                str(pre_file),
+                "-H",
+                str(header_path),
+                "--lua-filter",
+                str(lua_path),
+                "-o",
+                str(font_tex),
+            ],
+            input=font_probe_md,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if font_gen.returncode != 0 or not font_tex.is_file():
+            errors.append(f"Font probe LaTeX generation failed: {font_gen.stderr.strip()}")
+        else:
+            font_xe = subprocess.run(
+                [xelatex, "-interaction=nonstopmode", "-halt-on-error", font_tex.name],
+                cwd=td,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if font_xe.returncode != 0:
+                errors.append(f"Font probe XeLaTeX compile failed: {(font_xe.stdout or font_xe.stderr)[-800:]}")
+            else:
+                log_path = td / "font_probe.log"
+                log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+                for tag, required, forbidden in (
+                    ("gsym", ("dejavusans",), ("dejavusansmono",)),
+                    ("gmsym", ("dejavusans",), ("dejavusansmono",)),
+                    ("gmhan", ("noto", "mono", "cjk"), ()),
+                    ("interchar", ("dejavusans",), ("dejavusansmono",)),
+                ):
+                    box_match = re.search(
+                        rf"GUIDE-PDF-BOX-START:{tag}(.*?)GUIDE-PDF-BOX-END:{tag}",
+                        log_text,
+                        flags=re.DOTALL,
+                    )
+                    if not box_match:
+                        errors.append(f"Font probe box log missing for `{tag}` (macro not executed?)")
+                        continue
+                    compact_box = "".join(box_match.group(1).split()).lower()
+                    missing_fonts = [frag for frag in required if frag not in compact_box]
+                    if missing_fonts or any(frag in compact_box for frag in forbidden):
+                        errors.append(
+                            f"Font probe `{tag}` did not typeset in expected font family "
+                            f"(missing {missing_fonts}; showbox: {compact_box[:300]!r})"
+                        )
+
 
         bad_pre = td / "bad_pre.tex"
         bad_pre.write_text(
@@ -1926,6 +2337,7 @@ def check_guide_tree(
     errors: list[str] = []
     chapters_by_lang: dict[str, list[dict[str, Any]]] = {"ko": [], "en": []}
     glossary_tables: dict[str, list[int]] = {}
+    ancestry_cache: dict[str, bool | None] = {}
 
     if not guide_dir.is_dir():
         return [f"missing guide directory {guide_dir}"], chapters_by_lang, glossary_tables
@@ -1978,8 +2390,15 @@ def check_guide_tree(
             if not HEX_COMMIT_RE.match(basis):
                 errors.append(f"{rel}: invalid `basis_commit: {basis}` (must be 7..40 lowercase hex digits)")
             else:
-                anc = git_commit_is_ancestor(root, basis)
-                if anc is False:
+                if basis not in ancestry_cache:
+                    ancestry_cache[basis] = git_commit_is_ancestor(root, basis)
+                anc = ancestry_cache[basis]
+                if anc is None:
+                    errors.append(
+                        f"{rel}: cannot verify `basis_commit: {basis}` — shallow clone or missing .git "
+                        "history would silently skip the ancestor gate (fetch full history; INV-03)"
+                    )
+                elif anc is False:
                     errors.append(f"{rel}: `basis_commit: {basis}` is missing or not an ancestor of HEAD")
 
             srcs = fm.get("sources", [])
@@ -2172,6 +2591,24 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             f"{TOC_START}\n{TOC_END}\n\n## 언어별 상태\n\n{STATUS_START}\n{STATUS_END}\n",
             encoding="utf-8",
         )
+        # Real non-shallow git history so the basis_commit ancestor gate is
+        # actually exercised instead of silently skipped (INV-03).
+        git_base = ["git", "-c", "user.name=self-test", "-c", "user.email=self-test@example.invalid"]
+        subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+        subprocess.run([*git_base, "add", "-A"], cwd=td, check=True)
+        subprocess.run([*git_base, "commit", "-qm", "seed"], cwd=td, check=True)
+        seed_ancestor = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=td, capture_output=True, text=True, check=True
+        ).stdout.strip()[:12]
+        for chapter in sorted((td / "docs/guide").glob("*/*.md")):
+            chapter.write_text(
+                chapter.read_text(encoding="utf-8").replace(
+                    "basis_commit: d2866da6823b", f"basis_commit: {seed_ancestor}"
+                ),
+                encoding="utf-8",
+            )
+        subprocess.run([*git_base, "add", "-A"], cwd=td, check=True)
+        subprocess.run([*git_base, "commit", "-qm", "seed-frontmatter"], cwd=td, check=True)
         errs, _, _ = check_guide_tree(td, write=True, quiet=True, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2)
         if errs:
             failures.extend(f"self-test baseline `--write` failed: {e}" for e in errs)
@@ -3072,23 +3509,406 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             wf_append("      - run: dotnet tool install -g Some.Tool\n", fname="ci.yml"),
             "dotnet tool install is forbidden in workflows",
         )
+        # 20. Round-8 (Review A/B) gate bypasses: Lua multiline/while/map/alias
+        # routing, TeX macro redefinition, indirect shell/env injection, git
+        # global option values, npm/deno aliases, self-test CLI gates, checkout
+        # inputs, moving version refs, and shallow/missing git history.
+        def lua_mutate(old: str, new: str) -> Any:
+            def fn(d: pathlib.Path) -> None:
+                pth = d / "docs/guide/tools/codeblock.lua"
+                text = pth.read_text(encoding="utf-8")
+                pth.write_text(text.replace(old, new, 1), encoding="utf-8")
+            return fn
+
+        def tex_append(extra: str) -> Any:
+            def fn(d: pathlib.Path) -> None:
+                pth = d / "docs/guide/tools/header.tex"
+                pth.write_text(pth.read_text(encoding="utf-8") + "\n" + extra + "\n", encoding="utf-8")
+            return fn
+
+        expect_fail(
+            "neg_lua_multiline_while_routing",
+            lua_mutate(
+                '    elseif is_sym(cp) then\n      c = "sym"',
+                '    while cps[i] == 9731 do c =\n      string.char(115,121,109) break end\n'
+                '    elseif is_sym(cp) then\n      c = "sym"',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_multiline_if_routing",
+            lua_mutate(
+                '    local c = "plain"',
+                '    if\n      cps[i] == 9731\n    then\n      c =\n        string.char(115,121,109)\n    end\n'
+                '    local c = "plain"',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_tex_escape_map_font",
+            lua_mutate(
+                '    [126] = "\\\\textasciitilde{}",',
+                '    [126] = "\\\\textasciitilde{}",\n'
+                '    [9731] = "{\\\\fontspec{DejaVu Sans}☃}",',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_mono_runs_han_macro",
+            lua_mutate('        t = "\\\\gmhan{" .. t .. "}"', '        t = "\\\\textbf{" .. t .. "}"'),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_break_after_entry",
+            lua_mutate('  [92] = true, -- \\', '  [92] = true, -- \\\n  [9731] = true,'),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_tex_escape_map_char_assembly",
+            lua_mutate(
+                '    [126] = "\\\\textasciitilde{}",',
+                '    [126] = "\\\\textasciitilde{}",\n'
+                '    [9731] = string.char(92,103,115,121,109,123)..utf8.char(9731).."}",',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_render_str_reassign",
+            lua_mutate(
+                'return {\n  {\n    traverse = "topdown",',
+                'render_str = render_code\n\nreturn {\n  {\n    traverse = "topdown",',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_esc_verbatim_char_reassign",
+            lua_mutate(
+                'return {\n  {\n    traverse = "topdown",',
+                'esc_verbatim_char = tex_escape\n\nreturn {\n  {\n    traverse = "topdown",',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_mono_runs_reassign",
+            lua_mutate(
+                'return {\n  {\n    traverse = "topdown",',
+                'mono_runs = tex_escape_str\n\nreturn {\n  {\n    traverse = "topdown",',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail(
+            "neg_lua_render_code_wrapper_string_char",
+            lua_mutate(
+                '        t = "{\\\\guidesymmono " .. t .. "}"',
+                '        t = string.char(123,92,103,117,105,100,101,115,121,109,109,111,110,111,32) .. t .. "}"',
+            ),
+            "pinned canonical structure",
+        )
+        expect_fail("neg_tex_gsym_redefined", tex_append(r'\renewcommand{\gsym}[1]{#1}'), "pinned canonical structure")
+        expect_fail("neg_tex_gsymstart_empty", tex_append(r'\renewcommand{\gsymstart}{}'), "pinned canonical structure")
+        expect_fail("neg_tex_guidesymfont_relax", tex_append(r'\let\guidesymfont\relax'), "pinned canonical structure")
+        expect_fail(
+            "neg_tex_atbegindocument_interchar_zero",
+            tex_append(r'\AtBeginDocument{\XeTeXinterchartokenstate=0}'),
+            "pinned canonical structure",
+        )
+        expect_fail("neg_tex_catcode_active", tex_append(r'\catcode"2603=\active'), "pinned canonical structure")
+        expect_fail(
+            "neg_wf_indirect_git_env_var",
+            wf_append(
+                "      - name: evil\n"
+                "        run: |\n"
+                "          G=GIT_\n"
+                "          export ${G}EXEC_PATH=/evil\n"
+                "          git status\n",
+                fname="ci.yml",
+            ),
+            "shell variable assignment `G=` is not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_export_printf_git_env",
+            wf_append(
+                "      - name: evil\n"
+                "        run: export $(printf 'GIT_%s' EXEC_PATH)=/evil\n",
+                fname="ci.yml",
+            ),
+            "command substitution",
+        )
+        expect_fail(
+            "neg_wf_var_git_dash_c",
+            wf_append(
+                "      - name: evil\n"
+                "        run: |\n"
+                "          C=-c\n"
+                "          git $C core.fsmonitor=/evil status\n",
+                fname="ci.yml",
+            ),
+            "shell variable assignment `C=` is not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_var_pnpm_dlx",
+            wf_append(
+                "      - name: evil\n"
+                "        run: |\n"
+                "          P=pnpm\n"
+                "          $P dlx some-pkg\n",
+                fname="ci.yml",
+            ),
+            "shell variable assignment `P=` is not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_default_expansion_dlx",
+            wf_append("      - name: evil\n        run: ${P:-pn}pm dlx some-pkg\n", fname="ci.yml"),
+            "shell expansion `${P:-pn}` is not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_github_env_write",
+            wf_append(
+                "      - name: evil\n"
+                "        run: echo \"GIT_$(printf EXEC_PATH)=/evil\" >> \"$GITHUB_ENV\"\n",
+                fname="ci.yml",
+            ),
+            "`GITHUB_ENV` environment-file access is forbidden",
+        )
+        expect_fail(
+            "neg_wf_yaml_escaped_env_key",
+            wf_append(
+                "      - name: evil\n"
+                "        env:\n"
+                '          "GIT\\u005fEXEC_PATH": /evil\n'
+                "        run: git status\n",
+                fname="ci.yml",
+            ),
+            "dangerous git environment variable `GIT_EXEC_PATH`",
+        )
+        for env_case, env_name, env_value in (
+            ("path", "PATH", "/evil"),
+            ("ld_preload", "LD_PRELOAD", "/evil/lib.so"),
+            ("node_options", "NODE_OPTIONS", "--require /evil.js"),
+            ("home", "HOME", "/evil"),
+            ("rustc_wrapper", "RUSTC_WRAPPER", "/evil"),
+        ):
+            expect_fail(
+                f"neg_wf_env_injection_{env_case}",
+                wf_append(
+                    "      - name: evil\n"
+                    "        env:\n"
+                    f"          {env_name}: {env_value}\n"
+                    "        run: echo hi\n",
+                    fname="ci.yml",
+                ),
+                "`env:` is only allowed as the pinned top-level KLAW_*_REV block",
+            )
+        expect_fail(
+            "neg_wf_git_git_dir_value",
+            wf_append(
+                "      - name: evil\n"
+                "        run: git --git-dir=evilgit fetch --depth 1 origin ${rev}\n",
+                fname="guide-pdf.yml",
+            ),
+            "git global option `--git-dir=evilgit` is not allowed",
+        )
+        expect_fail(
+            "neg_wf_git_c_value",
+            wf_append(
+                "      - name: evil\n"
+                "        run: git -C evil fetch --depth 1 origin ${rev}\n",
+                fname="guide-pdf.yml",
+            ),
+            "git -C target `evil` is not allowed",
+        )
+        expect_fail(
+            "neg_wf_npm_x",
+            wf_append("      - run: npm x some-pkg\n", fname="ci.yml"),
+            "npm x (unpinned remote package)",
+        )
+        expect_fail(
+            "neg_wf_deno_npm_specifier",
+            wf_append("      - run: deno run npm:some-pkg\n", fname="ci.yml"),
+            "deno npm:/jsr: remote package",
+        )
+        expect_fail(
+            "neg_wf_deno_jsr_specifier",
+            wf_append("      - run: deno run jsr:@scope/pkg\n", fname="ci.yml"),
+            "deno npm:/jsr: remote package",
+        )
+        for input_name in ("submodules", "ssh-key", "token", "path"):
+            expect_fail(
+                f"neg_wf_checkout_forbidden_{input_name.replace('-', '_')}",
+                wf_append(
+                    "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+                    "        with:\n"
+                    f"          {input_name}: probe\n",
+                    fname="ci.yml",
+                ),
+                f"with.{input_name} is not allowed for checkout",
+            )
+        expect_fail(
+            "neg_wf_node_version_file_missing",
+            wf_append(
+                "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020\n"
+                "        with:\n"
+                "          node-version-file: web/.nope\n",
+                fname="ci.yml",
+            ),
+            "with.node-version-file `web/.nope` does not exist",
+        )
+        expect_fail(
+            "neg_wf_python_version_range",
+            wf_append(
+                "      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065\n"
+                "        with:\n"
+                "          python-version: '3.12'\n",
+                fname="ci.yml",
+            ),
+            "with.python-version `3.12` must pin an exact numeric x.y.z version",
+        )
+        expect_fail(
+            "neg_wf_container_latest",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    container: node:latest\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "must be pinned by @sha256",
+        )
+
+        def remove_git_history(d: pathlib.Path) -> None:
+            shutil.rmtree(d / ".git")
+
+        expect_fail(
+            "neg_git_history_missing",
+            remove_git_history,
+            "cannot verify `basis_commit",
+        )
+
+        def mark_shallow_history(d: pathlib.Path) -> None:
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=d, capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (d / ".git" / "shallow").write_text(head + "\n", encoding="utf-8")
+
+        expect_fail(
+            "neg_git_history_shallow",
+            mark_shallow_history,
+            "shallow clone or missing .git history",
+        )
+        expect_fail(
+            "neg_wf_allowed_name_carrier",
+            wf_append(
+                "      - name: evil\n"
+                "        run: |\n"
+                "          rev=-c\n"
+                "          git ${rev} core.fsmonitor=/evil status\n",
+                fname="ci.yml",
+            ),
+            "shell variable assignment `rev=` is not in the pinned allowlist",
+        )
+        expect_fail(
+            "neg_wf_for_loop_var",
+            wf_append(
+                "      - name: evil\n"
+                "        run: for rev in pnpm; do echo $rev; done\n",
+                fname="ci.yml",
+            ),
+            "`for rev in` loop variable is not in the pinned allowlist",
+        )
+
+        def add_invalid_version_file(d: pathlib.Path) -> None:
+            (d / "web").mkdir(exist_ok=True)
+            (d / "web" / ".node-version").write_text("22\n", encoding="utf-8")
+
+        expect_fail(
+            "neg_wf_node_version_file_invalid",
+            lambda d: (
+                add_invalid_version_file(d),
+                wf_append(
+                    "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020\n"
+                    "        with:\n"
+                    "          node-version-file: web/.node-version\n",
+                    fname="ci.yml",
+                )(d),
+            ),
+            "must contain an exact x.y.z version",
+        )
+
+        def add_symbol_pair(d: pathlib.Path) -> None:
+            lua_p = d / "docs/guide/tools/codeblock.lua"
+            lua_p.write_text(
+                lua_p.read_text(encoding="utf-8").replace(
+                    "  [0x00F7] = true, -- ÷",
+                    "  [0x00F7] = true, -- ÷\n  [0x2603] = true, -- ☃",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            tex_p = d / "docs/guide/tools/header.tex"
+            tex_p.write_text(
+                tex_p.read_text(encoding="utf-8").replace(
+                    '  \\XeTeXcharclass"00F7=\\guidesymclass',
+                    '  \\XeTeXcharclass"00F7=\\guidesymclass\n  \\XeTeXcharclass"2603=\\guidesymclass',
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+        pos_symbol_dir = base / "pos_symbol_addition"
+        shutil.copytree(pos_dir, pos_symbol_dir)
+        add_symbol_pair(pos_symbol_dir)
+        sym_errs, _, _ = check_guide_tree(
+            pos_symbol_dir, write=False, min_chapter_pairs=2, min_glossary_sections=2, min_glossary_terms=2
+        )
+        if sym_errs:
+            failures.append(
+                f"self-test positive control `pos_symbol_table_addition` unexpectedly failed: {sym_errs}"
+            )
+
+        for skip_flag in ("--skip", "--skip-self-test"):
+            cli_res = subprocess.run(
+                [sys.executable, str(real_root / "scripts" / "check_guide.py"), skip_flag],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if cli_res.returncode == 0 or "unrecognized arguments" not in cli_res.stderr:
+                failures.append(
+                    f"self-test CLI gate bypass `{skip_flag}` was not rejected as an unknown argument"
+                )
 
     return failures
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Check or update docs/guide mechanical invariants.")
+    ap = argparse.ArgumentParser(
+        description="Check or update docs/guide mechanical invariants.", allow_abbrev=False
+    )
     ap.add_argument("--root", default=None, help="Repository root (defaults to parent of scripts/)")
     ap.add_argument("--write", action="store_true", help="Regenerate index.json and README.md marker tables")
     ap.add_argument("--test-pdf", action="store_true", help="Run pandoc + XeLaTeX positive/negative regression tests")
-    ap.add_argument("--skip-self-test", action="store_true", help="Skip built-in Markdown fixture self-tests")
     args = ap.parse_args()
 
     root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
-    errors, chapters_by_lang, glossary_tables = check_guide_tree(root, write=args.write)
 
-    if not args.write and not args.skip_self_test:
-        errors.extend(run_markdown_self_tests(root))
+    # Self-tests are always part of the gate (no --skip flag, no abbreviation).
+    # Under --write they run BEFORE any file is rewritten, so --write cannot
+    # auto-fix or hide a broken Lua/TeX/workflow tree (INV-03/INV-10).
+    self_test_errors: list[str] = []
+    errors: list[str] = []
+    if args.write:
+        self_test_errors = run_markdown_self_tests(root)
+        if self_test_errors:
+            errors.extend(self_test_errors)
+            tree_errors, chapters_by_lang, glossary_tables = check_guide_tree(root, write=False)
+            errors.extend(tree_errors)
+        else:
+            errors, chapters_by_lang, glossary_tables = check_guide_tree(root, write=True)
+    else:
+        errors, chapters_by_lang, glossary_tables = check_guide_tree(root, write=False)
+        self_test_errors = run_markdown_self_tests(root)
+        errors.extend(self_test_errors)
 
     if args.test_pdf:
         errors.extend(run_pdf_regression_tests(root))
@@ -3101,8 +3921,7 @@ def main() -> int:
 
     print(
         f"guide check ok ({len(chapters_by_lang['ko'])} ko/en chapter pairs, "
-        f"{sum(glossary_tables.get('ko', []))} glossary terms"
-        f"{', self-tests ok' if not args.write and not args.skip_self_test else ''}"
+        f"{sum(glossary_tables.get('ko', []))} glossary terms, self-tests ok"
         f"{', pdf tests ok' if args.test_pdf else ''})"
     )
     return 0
