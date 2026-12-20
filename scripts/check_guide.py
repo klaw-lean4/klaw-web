@@ -159,9 +159,12 @@ def parse_frontmatter_text(text: str, rel: str, errors: list[str]) -> tuple[dict
             is_quoted = len(val_raw) >= 2 and (
                 (val_raw[0] == '"' and val_raw[-1] == '"') or (val_raw[0] == "'" and val_raw[-1] == "'")
             )
+            # Inline comment means whitespace + '#' + (whitespace|end). A '#word'
+            # token such as `#audit_axioms` in title/summary is content, not a
+            # comment; `summary: foo # comment` is rejected for every key.
             has_inline_comment = (
-                (key not in ("title", "summary") and (val_raw.startswith("#") or " #" in val_raw or "\t#" in val_raw))
-                or (key in ("title", "summary") and (val_raw.startswith("#") or "  #" in val_raw or "\t#" in val_raw))
+                val_raw.startswith("#")
+                or re.search(r"[ \t]#(?:[ \t]|$)", val_raw) is not None
             )
             if not is_quoted and has_inline_comment:
                 errors.append(
@@ -276,7 +279,6 @@ def check_markdown_body(
     expected_title: str | None,
     root: pathlib.Path,
     errors: list[str],
-    allow_retired_in_code_examples: bool = False,
 ) -> tuple[int, list[int]]:
     lines = body.split("\n")
     in_fence = False
@@ -310,14 +312,11 @@ def check_markdown_body(
                 in_fence = False
             continue
 
-        if not (in_fence and allow_retired_in_code_examples):
+        if True:
             for label, pat in RETIRED_PATTERNS:
                 for m in pat.finditer(raw):
                     matched = m.group(0)
                     if matched.endswith(".py") and (root / matched).is_file():
-                        continue
-                    # Allow explicit historical explanation of UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS in MAINTAINING.md
-                    if rel == "docs/guide/MAINTAINING.md" and "UPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS" in raw:
                         continue
                     errors.append(f"{rel}:{lineno}: {label} `{matched}`")
 
@@ -532,7 +531,12 @@ def build_lang_status_table(chapters_by_lang: dict[str, list[dict[str, Any]]]) -
         en = en_map[cid]
         ko_h2 = ko["h2"]
         en_h2 = en["h2"]
-        scope = f"절 수 동일 ({en_h2}/{ko_h2}절)" if en_h2 == ko_h2 else f"핵심 요약 ({en_h2}/{ko_h2}절)"
+        if en_h2 == ko_h2:
+            scope = f"절 수 동일 ({en_h2}/{ko_h2}절)"
+        elif en_h2 < ko_h2:
+            scope = f"핵심 요약 ({en_h2}/{ko_h2}절)"
+        else:
+            scope = f"영문 확장 ({en_h2}/{ko_h2}절)"
         rows.append(
             f"| {ko['order']:02d} | `{cid}` | {ko['updated']} (`{ko['basis_commit']}`) | {en['updated']} (`{en['basis_commit']}`) | {ko_h2} / {en_h2} | {scope} |"
         )
@@ -584,7 +588,15 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
     if not m_single:
         errors.append("docs/guide/tools/codeblock.lua: missing declarative `local SYM_SINGLE = { ... }` table")
     else:
-        for m in re.finditer(r"\[\s*0x([0-9A-Fa-f]+)\s*\]\s*=\s*true", m_single.group(1)):
+        singles = list(re.finditer(r"\[\s*0x([0-9A-Fa-f]+)\s*\]\s*=\s*true", m_single.group(1)))
+        # Every table entry must parse: a decimal entry like [9731] = true
+        # would otherwise route a symbol the parity check never sees.
+        declared = m_single.group(1).count("= true")
+        if declared != len(singles):
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: SYM_SINGLE declares {declared} entries but only {len(singles)} parse as [0x....] = true"
+            )
+        for m in singles:
             cp = int(m.group(1), 16)
             intervals.append((cp, cp))
 
@@ -592,7 +604,13 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
     if not m_ranges:
         errors.append("docs/guide/tools/codeblock.lua: missing declarative `local SYM_RANGES = { ... }` table")
     else:
-        for m in re.finditer(r"\{\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*\}", m_ranges.group(1)):
+        ranges = list(re.finditer(r"\{\s*0x([0-9A-Fa-f]+)\s*,\s*0x([0-9A-Fa-f]+)\s*\}", m_ranges.group(1)))
+        declared_ranges = m_ranges.group(1).count("{")
+        if declared_ranges != len(ranges):
+            errors.append(
+                f"docs/guide/tools/codeblock.lua: SYM_RANGES declares {declared_ranges} entries but only {len(ranges)} parse as {{ 0x...., 0x.... }}"
+            )
+        for m in ranges:
             lo = int(m.group(1), 16)
             hi = int(m.group(2), 16)
             if lo > hi:
@@ -604,7 +622,14 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
         errors.append("docs/guide/tools/codeblock.lua: missing `local function is_sym(cp)`")
     else:
         fn_body = m_fn.group(1)
-        if "is_wide_emoji" in fn_body or "0x" in fn_body:
+        # No ad-hoc code points: hex literals, decimal comparisons against cp
+        # (e.g. `or cp == 9731`), or wide-emoji delegation all bypass parity.
+        if (
+            "is_wide_emoji" in fn_body
+            or "0x" in fn_body
+            or re.search(r"\bcp\s*(?:==|~=|<=|>=|<|>)\s*\d", fn_body)
+            or re.search(r"\d\s*(?:<=|>=|<|>)\s*cp\b", fn_body)
+        ):
             errors.append(
                 "docs/guide/tools/codeblock.lua: `is_sym(cp)` must delegate strictly to `SYM_SINGLE` and `SYM_RANGES` without extra ad-hoc ranges"
             )
@@ -614,8 +639,9 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
 
 def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, int]]:
     intervals: list[tuple[int, int]] = []
+    parsed = 0
     for m in re.finditer(
-        r'\\@tempcnta="([0-9A-Fa-f]+)\s*\\loop\s*\\XeTeXcharclass\\@tempcnta=\\guidesymclass\s*\\ifnum\\@tempcnta<"([0-9A-Fa-f]+)',
+        r'\\@tempcnta\s*=\s*"([0-9A-Fa-f]+)\s*\\loop\s*\\XeTeXcharclass\s*\\@tempcnta\s*=\s*\\guidesymclass\s*\\ifnum\s*\\@tempcnta\s*<\s*"([0-9A-Fa-f]+)',
         header,
     ):
         lo = int(m.group(1), 16)
@@ -623,11 +649,20 @@ def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, i
         if lo > hi:
             errors.append(f"docs/guide/tools/header.tex: inverted charclass loop 0x{lo:04X}..0x{hi:04X}")
         intervals.append((lo, hi))
+        parsed += 1
 
-    for m in re.finditer(r'\\XeTeXcharclass"([0-9A-Fa-f]+)=\\guidesymclass', header):
+    for m in re.finditer(r'\\XeTeXcharclass\s*"?([0-9A-Fa-f]+)\s*=\s*\\guidesymclass', header):
         cp = int(m.group(1), 16)
         intervals.append((cp, cp))
+        parsed += 1
 
+    # Every \XeTeXcharclass occurrence must be accounted for: a spaced or
+    # otherwise unparsed form (valid TeX) must not silently diverge routing.
+    occurrences = header.count("\\XeTeXcharclass")
+    if occurrences != parsed:
+        errors.append(
+            f"docs/guide/tools/header.tex: {occurrences} \\XeTeXcharclass occurrences but only {parsed} parse into the parity set"
+        )
     if not intervals:
         errors.append("docs/guide/tools/header.tex: found 0 `\\guidesymclass` character mappings")
     return normalize_intervals(intervals)
@@ -686,16 +721,59 @@ def check_pdf_tools_static(guide_dir: pathlib.Path, errors: list[str]) -> None:
 def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
     wf_path = root / ".github" / "workflows" / "guide-pdf.yml"
     if not wf_path.is_file():
+        # Missing workflow must fail, not silently skip the pinning gate (INV-03).
+        errors.append(".github/workflows/guide-pdf.yml: missing (pinning gate cannot run)")
         return
-    wf = wf_path.read_text(encoding="utf-8")
-    for var in ("KLAW_LEAN4_REV", "KLAW_INGEST_REV", "KLAW_PARSER_REV", "KLAW_VERIFY_REV"):
+    # Strip full-line and trailing YAML comments so mentioning a forbidden
+    # form in a comment is not a false positive, and code cannot hide in one.
+    lines = []
+    for raw in wf_path.read_text(encoding="utf-8").splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        lines.append(re.sub(r"\s+#.*$", "", raw))
+    wf = "\n".join(lines)
+
+    rev_vars = ("KLAW_LEAN4_REV", "KLAW_INGEST_REV", "KLAW_PARSER_REV", "KLAW_VERIFY_REV")
+    for var in rev_vars:
         m = re.search(rf"^\s*{var}:\s*(\S+)\s*$", wf, flags=re.MULTILINE)
         if not m or not FULL_SHA_RE.fullmatch(m.group(1).strip("\"'")):
             errors.append(f".github/workflows/guide-pdf.yml: `{var}` must be pinned to a 40-char commit SHA")
-    if "--branch " in wf:
-        errors.append(".github/workflows/guide-pdf.yml: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
-    if "||" in wf and "git clone" in wf:
-        errors.append(".github/workflows/guide-pdf.yml: silent `|| git clone` branch fallback forbidden")
+
+    # Pinned variables must actually be wired into every fetch/install site.
+    required = [
+        ('--rev "${KLAW_LEAN4_REV}"', "cargo install must use --rev \"${KLAW_LEAN4_REV}\""),
+        ('fetch --depth 1 origin "${rev}"', 'sibling fetch must use origin \"${rev}\"'),
+        ('"klaw-lean4:${KLAW_LEAN4_REV}"', "sibling spec must bind klaw-lean4 to ${KLAW_LEAN4_REV}"),
+        ('"klaw-ingest:${KLAW_INGEST_REV}"', "sibling spec must bind klaw-ingest to ${KLAW_INGEST_REV}"),
+        ('"klaw-parser:${KLAW_PARSER_REV}"', "sibling spec must bind klaw-parser to ${KLAW_PARSER_REV}"),
+        ('"klaw-verify:${KLAW_VERIFY_REV}"', "sibling spec must bind klaw-verify to ${KLAW_VERIFY_REV}"),
+    ]
+    for needle, msg in required:
+        if needle not in wf:
+            errors.append(f".github/workflows/guide-pdf.yml: {msg}")
+
+    forbidden = [
+        (r"--branch(?:=|\s)", "unpinned `--branch` reference forbidden (use pinned 40-hex SHA)"),
+        (r"git\s+clone\s+(?:[^\n]*\s)?-b(?:=|\s)", "unpinned `git clone -b` forbidden"),
+        (r"--rev\s+(?!\"\$\{KLAW_LEAN4_REV\}\")", "--rev must be exactly \"${KLAW_LEAN4_REV}\""),
+        (r"fetch[^\n]*\borigin\s+(?!\"\$\{rev\}\")", "fetch must target only \"${rev}\" (no branch fetch)"),
+        (r"\|\|[^\n]*git\s+clone", "silent `|| git clone` branch fallback forbidden"),
+        (r"--skip-self-test", "CI must not pass --skip-self-test"),
+    ]
+    for pat, msg in forbidden:
+        if re.search(pat, wf):
+            errors.append(f".github/workflows/guide-pdf.yml: {msg}")
+    for m in re.finditer(r"git\s+clone\s+([^\n]*)", wf):
+        if "--local" not in m.group(1):
+            errors.append(".github/workflows/guide-pdf.yml: only `git clone --local` of this repo is allowed")
+    for m in re.finditer(r"checkout\s+([^\n]*)", wf):
+        if "--detach" not in m.group(1):
+            errors.append(".github/workflows/guide-pdf.yml: checkout must use --detach with a pinned SHA")
+    # Actions pinned by full SHA, not moving tags (INV-08).
+    for m in re.finditer(r"uses:\s*(\S+)", wf):
+        ref = m.group(1).strip("\"'")
+        if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+            errors.append(f".github/workflows/guide-pdf.yml: action `{ref}` must be pinned to a 40-char commit SHA")
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -722,7 +800,7 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
     # Title exercises representative characters from SYM_SINGLE (§, ·) and every SYM_RANGES block
     # (α, —, •, …, ′, ₁, ℕ, ⊢, ⟦y⟧, ⤇) to prove title/body parity under \tracinglostchars=3.
     sample_md = (
-        "# 제목 § · α — • … ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ `ascii_code` 기호 {#chap-smoke}\n\n"
+        "# 제목 § · α — • … ′ ₁ ℕ ⊢ ► ⟦y⟧ ⤇ `ascii_code` 기호 {#chap-smoke}\n\n"
         "본문 기호: § · α — • … ′ ₁ ∀ ∃ ∧ ∨ ∈ ∉ ⊆ ⇒ ⟺ ∘ − ≤ ≥ ≠ ¬ ↔ ℕ ⟨2, 3⟩ ⟦R1⟧ ► ◄ ▼ △ ⤇.\n\n"
         "인라인 코드: `a  b` (연속 공백), `crates/klaw-tools/src/guide_build.rs:very-long-identifier\\with:separators`, "
         "`∘ − ≤ ℕ α₁ ⟦R1⟧ 한글`.\n\n"
@@ -752,9 +830,9 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
             tex_out = tex_res.stdout
             # Pandoc latex writer normalizes `—` to `---` and `…` to `\ldots{}` while keeping raw UTF-8 symbols intact.
             expected_candidates = (
-                "{제목 § · α — • … ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
-                "{제목 § · α --- • \\ldots{} ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
-                "{제목 § · α --- • \\ldots ′ ₁ ℕ ⊢ ⟦y⟧ ⤇ ascii\\_code 기호}",
+                "{제목 § · α — • … ′ ₁ ℕ ⊢ ► ⟦y⟧ ⤇ ascii\\_code 기호}",
+                "{제목 § · α --- • \\ldots{} ′ ₁ ℕ ⊢ ► ⟦y⟧ ⤇ ascii\\_code 기호}",
+                "{제목 § · α --- • \\ldots ′ ₁ ℕ ⊢ ► ⟦y⟧ ⤇ ascii\\_code 기호}",
             )
             if not any(cand in tex_out for cand in expected_candidates):
                 errors.append(f"PDF bookmark lost symbol in Header output: {tex_out[:280]!r}")
@@ -1106,9 +1184,20 @@ def check_guide_tree(
 def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
     """Positive/negative fixture self-tests proving every mechanical gate catches violations (INV-03/INV-10)."""
     failures: list[str] = []
+    for rel in (
+        "docs/guide/tools/codeblock.lua",
+        "docs/guide/tools/header.tex",
+        "docs/guide/MAINTAINING.md",
+        ".github/workflows/guide-pdf.yml",
+    ):
+        if not (real_root / rel).is_file():
+            failures.append(f"self-test seed missing: {rel}")
+    if failures:
+        return failures
     real_lua = (real_root / "docs" / "guide" / "tools" / "codeblock.lua").read_text(encoding="utf-8")
     real_tex = (real_root / "docs" / "guide" / "tools" / "header.tex").read_text(encoding="utf-8")
     real_maint = (real_root / "docs" / "guide" / "MAINTAINING.md").read_text(encoding="utf-8")
+    real_wf = (real_root / ".github" / "workflows" / "guide-pdf.yml").read_text(encoding="utf-8")
 
     def seed_fixture(td: pathlib.Path) -> None:
         for sub in ("docs/guide/ko", "docs/guide/en", "docs/guide/tools", ".github/workflows", "scripts"):
@@ -1117,14 +1206,8 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         (td / "docs/guide/tools/codeblock.lua").write_text(real_lua, encoding="utf-8")
         (td / "docs/guide/tools/header.tex").write_text(real_tex, encoding="utf-8")
         (td / "docs/guide/MAINTAINING.md").write_text(real_maint, encoding="utf-8")
-        (td / ".github/workflows/guide-pdf.yml").write_text(
-            "env:\n"
-            "  KLAW_LEAN4_REV: 57fc81ad41af89015fbd2beb04160998de4a6544\n"
-            "  KLAW_INGEST_REV: d1596be465e072417bea80d4ab1fa7c155d1a95b\n"
-            "  KLAW_PARSER_REV: dba05f185e43f590d666dcdecbb032ff4388fd80\n"
-            "  KLAW_VERIFY_REV: 5c8b20be5621320f2fe7b44ce87e2e8f5f518ca6\n",
-            encoding="utf-8",
-        )
+        # Seed from the real workflow so pinned SHAs cannot drift from the fixture.
+        (td / ".github/workflows/guide-pdf.yml").write_text(real_wf, encoding="utf-8")
         for lang, t0, t90 in (("ko", "머리말", "용어집"), ("en", "Preface", "Glossary")):
             (td / f"docs/guide/{lang}/00-preface.md").write_text(
                 f"---\nid: preface\norder: 0\nlang: {lang}\ntitle: {t0}\nsummary: s\n"
@@ -1160,7 +1243,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         if pos_errs:
             failures.append(f"self-test positive baseline failed: {pos_errs}")
 
-        def expect_fail(case_name: str, mutate_fn: Any, min_pairs: int = 2) -> None:
+        def expect_fail(case_name: str, mutate_fn: Any, expect: str, min_pairs: int = 2) -> None:
             case_dir = base / case_name
             shutil.copytree(pos_dir, case_dir)
             mutate_fn(case_dir)
@@ -1169,13 +1252,18 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             )
             if not errs:
                 failures.append(f"self-test negative control `{case_name}` unexpectedly passed")
+            elif not any(expect in e for e in errs):
+                failures.append(
+                    f"self-test negative control `{case_name}` failed without expected error {expect!r}: {errs}"
+                )
 
         # 1. Vacuous / insufficient chapter count
-        expect_fail("neg_min_chapters", lambda d: None, min_pairs=21)
+        expect_fail("neg_min_chapters", lambda d: None, "minimum required is 21", min_pairs=21)
         # 2. Missing glossary pair
         expect_fail(
             "neg_missing_glossary",
             lambda d: ((d / "docs/guide/ko/90-glossary.md").unlink(), (d / "docs/guide/en/90-glossary.md").unlink()),
+            "glossary",
             min_pairs=1,
         )
         # 3. Glossary row drift
@@ -1185,6 +1273,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/en/90-glossary.md").read_text(encoding="utf-8") + "| extra | row |\n",
                 encoding="utf-8",
             ),
+            "glossary"
         )
         # 4. Duplicate heading anchor slug
         expect_fail(
@@ -1193,6 +1282,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "\n### 원칙\n\n본문\n\n### 원칙\n",
                 encoding="utf-8",
             ),
+            "duplicate heading anchor"
         )
         # 5. Broken table column count
         expect_fail(
@@ -1201,6 +1291,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "| 1 | 2 | 3 |\n",
                 encoding="utf-8",
             ),
+            "columns"
         )
         # 6. Retired Python / legacy rust/ path in chapter body
         expect_fail(
@@ -1209,6 +1300,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/en/00-preface.md").read_text(encoding="utf-8") + "\nRun `python3 ksem/old.py`.\n",
                 encoding="utf-8",
             ),
+            "retired"
         )
         # 7. Retired path injected into non-allowlisted index.json field
         def inject_bad_index(d: pathlib.Path) -> None:
@@ -1217,7 +1309,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             obj["about"] = "legacy rust/klaw-db/src/lib.rs reference"
             idx_p.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        expect_fail("neg_index_retired", inject_bad_index)
+        expect_fail("neg_index_retired", inject_bad_index, "retired")
         # 8. Stale corpus figure
         expect_fail(
             "neg_stale_figure",
@@ -1225,6 +1317,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/ko/00-preface.md").read_text(encoding="utf-8") + "\n코퍼스 29,508건 (96.75%).\n",
                 encoding="utf-8",
             ),
+            "stale"
         )
         # 9. README TOC/status desync
         expect_fail(
@@ -1233,6 +1326,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 (d / "docs/guide/README.md").read_text(encoding="utf-8").replace("00-preface.md", "99-stale.md"),
                 encoding="utf-8",
             ),
+            "README"
         )
         # 10. Lua vs header.tex symbol range drift
         expect_fail(
@@ -1243,6 +1337,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 .replace('\\XeTeXcharclass"00B7=\\guidesymclass\n', ""),
                 encoding="utf-8",
             ),
+            "diverge"
         )
         # 11. Compact non-ISO date `20261219` and unquoted inline `#` comment
         expect_fail(
@@ -1253,6 +1348,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 .replace("updated: 2026-12-19", "updated: 20261219"),
                 encoding="utf-8",
             ),
+            "updated"
         )
         expect_fail(
             "neg_inline_yaml_comment",
@@ -1262,14 +1358,88 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 .replace("order: 0", "order: 0 # inline comment"),
                 encoding="utf-8",
             ),
+            "inline"
         )
-        # 12. Unpinned workflow `--branch`
+        # 12. Workflow pinning bypass forms (INV-08/03)
+        def wf_mutate(old: str, new: str) -> Any:
+            def fn(d: pathlib.Path) -> None:
+                p = d / ".github/workflows/guide-pdf.yml"
+                p.write_text(p.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+            return fn
+
         expect_fail(
-            "neg_unpinned_workflow",
+            "neg_wf_branch_eq",
+            wf_mutate('--rev "${KLAW_LEAN4_REV}"', "--branch=main"),
+            "--branch",
+        )
+        expect_fail(
+            "neg_wf_missing",
+            lambda d: (d / ".github/workflows/guide-pdf.yml").unlink(),
+            "missing (pinning gate",
+        )
+        expect_fail(
+            "neg_wf_fetch_branch",
+            wf_mutate('fetch --depth 1 origin "${rev}"', "fetch --depth 1 origin main"),
+            "fetch must target",
+        )
+        expect_fail(
+            "neg_wf_literal_rev",
+            wf_mutate('--rev "${KLAW_LEAN4_REV}"', "--rev main"),
+            "--rev must be exactly",
+        )
+        expect_fail(
+            "neg_wf_action_tag",
             lambda d: (d / ".github/workflows/guide-pdf.yml").write_text(
-                (d / ".github/workflows/guide-pdf.yml").read_text(encoding="utf-8") + "\n# --branch main\n",
+                re.sub(
+                    r"uses: actions/checkout@[0-9a-f]{40}",
+                    "uses: actions/checkout@v4",
+                    (d / ".github/workflows/guide-pdf.yml").read_text(encoding="utf-8"),
+                ),
                 encoding="utf-8",
             ),
+            "must be pinned to a 40-char",
+        )
+        # 13. Symbol parser bypass forms
+        expect_fail(
+            "neg_tex_spaced_sym",
+            lambda d: (d / "docs/guide/tools/header.tex").write_text(
+                (d / "docs/guide/tools/header.tex").read_text(encoding="utf-8")
+                + '\n\\XeTeXcharclass "00A9 = \\guidesymclass\n',
+                encoding="utf-8",
+            ),
+            "diverge",
+        )
+        expect_fail(
+            "neg_lua_decimal_sym",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua")
+                .read_text(encoding="utf-8")
+                .replace("if SYM_SINGLE[cp] then return true end",
+                         "if SYM_SINGLE[cp] or cp == 9731 then return true end"),
+                encoding="utf-8",
+            ),
+            "ad-hoc",
+        )
+        # 14. MAINTAINING token line must not exempt other retired paths
+        expect_fail(
+            "neg_maint_token_line",
+            lambda d: (d / "docs/guide/MAINTAINING.md").write_text(
+                (d / "docs/guide/MAINTAINING.md").read_text(encoding="utf-8")
+                + "\nUPSTREAM_KLAW_TOOLS_LOCKED_INDEX_FIELDS compiler/klaw/src/main.rs ksem/old.py\n",
+                encoding="utf-8",
+            ),
+            "retired",
+        )
+        # 15. summary inline comment rejected; #word content allowed (positive in baseline docs)
+        expect_fail(
+            "neg_summary_inline_comment",
+            lambda d: (d / "docs/guide/ko/00-preface.md").write_text(
+                (d / "docs/guide/ko/00-preface.md")
+                .read_text(encoding="utf-8")
+                .replace("summary: s", "summary: 한 줄 요약 # 인라인 주석"),
+                encoding="utf-8",
+            ),
+            "inline `#` comment",
         )
 
     return failures
