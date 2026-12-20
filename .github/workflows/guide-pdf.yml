@@ -18,33 +18,54 @@ on:
 permissions:
   contents: read
 
+env:
+  KLAW_LEAN4_REV: 57fc81ad41af89015fbd2beb04160998de4a6544
+  KLAW_INGEST_REV: d1596be465e072417bea80d4ab1fa7c155d1a95b
+  KLAW_PARSER_REV: dba05f185e43f590d666dcdecbb032ff4388fd80
+  KLAW_VERIFY_REV: 5c8b20be5621320f2fe7b44ce87e2e8f5f518ca6
+
 jobs:
   build-pdf:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
         with:
           toolchain: 1.100.1
-      - name: Install klaw-tools
-        run: RUSTFLAGS="" cargo install --git https://github.com/klaw-lean4/klaw-lean4 --branch main klaw-tools --locked
-      - name: Check guide mechanical invariants
+      - name: Install klaw-tools at pinned revision
+        run: RUSTFLAGS="" cargo install --git https://github.com/klaw-lean4/klaw-lean4 --rev "${KLAW_LEAN4_REV}" klaw-tools --locked
+      - name: Check guide mechanical invariants and self-tests
         run: python3 scripts/check_guide.py
-      - name: Prepare combined multi-repo source root for klaw-tools
+      - name: Prepare combined multi-repo source root at pinned revisions
         run: |
+          set -euo pipefail
           rm -rf /tmp/guide-workspace /tmp/klaw-siblings
           git clone --local --no-hardlinks . /tmp/guide-workspace
           git -C /tmp/guide-workspace checkout --detach "${GITHUB_SHA}"
           mkdir -p /tmp/klaw-siblings
-          for repo in klaw-lean4 klaw-ingest klaw-parser klaw-verify; do
-            git clone --depth 1 --branch develop "https://github.com/klaw-lean4/${repo}.git" "/tmp/klaw-siblings/${repo}" || \
-              git clone --depth 1 "https://github.com/klaw-lean4/${repo}.git" "/tmp/klaw-siblings/${repo}"
-            rm -rf "/tmp/klaw-siblings/${repo}/.git" "/tmp/klaw-siblings/${repo}/docs/guide"
-            cp -r --update=none "/tmp/klaw-siblings/${repo}/." /tmp/guide-workspace/ 2>/dev/null || \
-              cp -rn "/tmp/klaw-siblings/${repo}/." /tmp/guide-workspace/
+          for spec in \
+            "klaw-lean4:${KLAW_LEAN4_REV}" \
+            "klaw-ingest:${KLAW_INGEST_REV}" \
+            "klaw-parser:${KLAW_PARSER_REV}" \
+            "klaw-verify:${KLAW_VERIFY_REV}"; do
+            repo="${spec%%:*}"
+            rev="${spec#*:}"
+            dest="/tmp/klaw-siblings/${repo}"
+            mkdir -p "${dest}"
+            git -C "${dest}" init -q
+            git -C "${dest}" remote add origin "https://github.com/klaw-lean4/${repo}.git"
+            git -C "${dest}" fetch --depth 1 origin "${rev}"
+            git -C "${dest}" checkout -q --detach FETCH_HEAD
+            actual="$(git -C "${dest}" rev-parse HEAD)"
+            if [ "${actual}" != "${rev}" ]; then
+              echo "ERROR: ${repo} resolved to ${actual}, expected ${rev}" >&2
+              exit 1
+            fi
+            rm -rf "${dest}/.git" "${dest}/docs/guide"
+            cp -r --update=none "${dest}/." /tmp/guide-workspace/
           done
       - name: Check guide format, pairs, and index
         run: klaw-tools guide-check --root /tmp/guide-workspace
@@ -52,8 +73,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pandoc texlive-xetex texlive-latex-recommended texlive-fonts-recommended lmodern \
-            fonts-noto-cjk fonts-dejavu-core
+            pandoc=3.1.3+ds-2 texlive-xetex=2023.20240207-1 \
+            texlive-latex-recommended=2023.20240207-1 texlive-fonts-recommended=2023.20240207-1 \
+            lmodern=2.005-1 fonts-noto-cjk=1:20230817+repack1-3 fonts-dejavu-core=2.37-8
       - name: Run PDF filter and missing-glyph negative/positive regression tests
         run: python3 scripts/check_guide.py --test-pdf
       - name: Build Korean and English guide PDFs
@@ -64,7 +86,7 @@ jobs:
       - name: Verify PDF manifest hash
         run: klaw-tools guide-check --root /tmp/guide-workspace --check-pdf
       - name: Upload PDF artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: klaw-guide-pdf
           path: |

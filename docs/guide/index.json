@@ -1013,7 +1013,7 @@
         "lean/KLawC/Core/Refs.lean"
       ],
       "summary": {
-        "en": "Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.",
+        "en": "Plain-language definitions of legal, logic/math, Lean/verification, and compiler & Klaw pipeline terms used throughout this guide, with chapter cross-references.",
         "ko": "법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다."
       },
       "title": {
