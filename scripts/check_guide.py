@@ -31,9 +31,11 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,6 +64,37 @@ FM_ITEM_RE = re.compile(r"^\s+-\s+(.*)$")
 FM_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$")
 FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+
+
+def _writable_remove(func: Any, path: str, exc: Any = None) -> None:
+    """shutil.rmtree error hook that clears read-only bits (Windows `.git/objects` 0444)."""
+    for target in (path, os.path.dirname(path)):
+        if not target:
+            continue
+        try:
+            os.chmod(target, os.stat(target).st_mode | stat.S_IRWXU)
+        except OSError:
+            pass
+    func(path)
+
+
+def remove_tree(path: pathlib.Path) -> None:
+    """Remove a directory tree, including read-only files/dirs, on POSIX and Windows."""
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_writable_remove)
+    else:
+        shutil.rmtree(path, onerror=_writable_remove)
+
+
+class _SafeTemporaryDirectory(tempfile.TemporaryDirectory):
+    """TemporaryDirectory whose cleanup tolerates read-only git object files on Windows."""
+
+    def cleanup(self) -> None:
+        self._finalizer.detach()
+        remove_tree(pathlib.Path(self.name))
+
 
 # Exact cross-repo byte-compatibility exclusion for `klaw-lean4` (`crates/klaw-tools/src/guide_check.rs::build_index`).
 # Any retired path outside these two exact JSON field paths in `docs/guide/index.json` is rejected.
@@ -598,20 +631,40 @@ def expand_intervals(intervals: list[tuple[int, int]]) -> set[int]:
     return pts
 
 
+def _lua_long_bracket_open(text: str, i: int) -> tuple[int, int] | None:
+    """Return (level, opener_length) if `text[i:]` opens a Lua long bracket `[=*[`."""
+    if i >= len(text) or text[i] != "[":
+        return None
+    j = i + 1
+    while j < len(text) and text[j] == "=":
+        j += 1
+    if j < len(text) and text[j] == "[":
+        return j - i - 1, j - i + 1
+    return None
+
+
+def _lua_long_bracket_end(text: str, start: int, level: int) -> int:
+    """Return the offset just past the matching `]=^k]` closer (or len(text) if unclosed)."""
+    closer = "]" + "=" * level + "]"
+    found = text.find(closer, start)
+    return len(text) if found == -1 else found + len(closer)
+
+
 def _strip_lua_comments_strings(lua: str) -> str:
     """Blank out Lua comments and string literals, preserving offsets/newlines.
 
     Occurrence accounting for the symbol tables must see code only: a mention
     in a comment is not a reference, and a reference cannot hide in a string
-    that is later loaded (dynamic loading is forbidden below).
+    that is later loaded (dynamic loading is forbidden below). Level-k long
+    brackets (`--[=[ ... ]=]`, `[=[ ... ]=]`) are Lua's block comment/string
+    syntax and are handled with the matching equal-sign count (INV-03/INV-10).
     """
     out = list(lua)
     i, n = 0, len(lua)
     while i < n:
-        if lua.startswith("--[[", i) or lua.startswith("[[", i):
+        if lua.startswith("--", i) and (lb := _lua_long_bracket_open(lua, i + 2)) is not None:
             start = i
-            i = lua.find("]]", i + 2)
-            i = n if i == -1 else i + 2
+            i = _lua_long_bracket_end(lua, i + 2 + lb[1], lb[0])
             for j in range(start, i):
                 if out[j] != "\n":
                     out[j] = " "
@@ -621,6 +674,12 @@ def _strip_lua_comments_strings(lua: str) -> str:
             i = n if i == -1 else i
             for j in range(start, i):
                 out[j] = " "
+        elif (lb := _lua_long_bracket_open(lua, i)) is not None:
+            start = i
+            i = _lua_long_bracket_end(lua, i + lb[1], lb[0])
+            for j in range(start, i):
+                if out[j] != "\n":
+                    out[j] = " "
         elif lua[i] in "\"'":
             quote = lua[i]
             start = i
@@ -641,15 +700,15 @@ def _strip_lua_comments(lua: str) -> str:
 
     The structural routing whitelist needs the literal values in classification
     lines (`c = "sym"`, `cls == "han"`), unlike `_strip_lua_comments_strings`
-    which blanks strings for occurrence accounting.
+    which blanks strings for occurrence accounting. Level-k long bracket
+    comments (`--[=[ ... ]=]`) are blanked and long-bracket strings kept.
     """
     out = list(lua)
     i, n = 0, len(lua)
     while i < n:
-        if lua.startswith("--[[", i) or lua.startswith("[[", i):
+        if lua.startswith("--", i) and (lb := _lua_long_bracket_open(lua, i + 2)) is not None:
             start = i
-            i = lua.find("]]", i + 2)
-            i = n if i == -1 else i + 2
+            i = _lua_long_bracket_end(lua, i + 2 + lb[1], lb[0])
             for j in range(start, i):
                 if out[j] != "\n":
                     out[j] = " "
@@ -660,6 +719,8 @@ def _strip_lua_comments(lua: str) -> str:
             for j in range(start, i):
                 if out[j] != "\n":
                     out[j] = " "
+        elif (lb := _lua_long_bracket_open(lua, i)) is not None:
+            i = _lua_long_bracket_end(lua, i + lb[1], lb[0])
         elif lua[i] in "\"'":
             quote = lua[i]
             i += 1
@@ -698,8 +759,26 @@ def _validate_lua_table_body(body: str, entry_pattern: str, label: str, errors: 
     # `body` must already be comment/string-stripped (`_strip_lua_comments_strings`, Lua-aware):
     # a comment inside the table (`-- [0x2B50] = true`) is blanked before both entry parsing
     # and validation, so it can neither smuggle an entry past validation nor count as a
-    # routed code point (INV-03/INV-10).
-    if not re.fullmatch(rf"(?:\s*{entry_pattern}\s*,?\s*)*", body):
+    # routed code point (INV-03/INV-10). Scanned linearly (no nested-quantifier regex)
+    # so an invalid body fails fast instead of backtracking exponentially.
+    entry_re = re.compile(entry_pattern)
+    pos, n = 0, len(body)
+    valid = True
+    while True:
+        while pos < n and body[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        em = entry_re.match(body, pos)
+        if not em or em.end() == pos:
+            valid = False
+            break
+        pos = em.end()
+        while pos < n and body[pos].isspace():
+            pos += 1
+        if pos < n and body[pos] == ",":
+            pos += 1
+    if not valid:
         errors.append(
             f"docs/guide/tools/codeblock.lua: `{label}` body may contain only pinned declarative "
             "data entries (no expressions, calls, or executable tokens)"
@@ -1443,12 +1522,26 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         return text
 
     # apt/apt-get options that take a separate argument; parsed so that options placed
-    # before the subcommand (`apt-get -y install pandoc`) are recognised and option values
-    # (`apt-get install -t noble pandoc=1.0`) are not mistaken for package names (INV-08/INV-09).
-    apt_opt_with_arg = {
-        "-o", "--option", "-c", "--config-file", "-t", "--target-release",
-        "-a", "--host-architecture", "--default-release",
+    # before the subcommand (`apt-get -y install pandoc`) and bundled short options
+    # (`apt-get -yt noble install pandoc`) are recognised and option values
+    # (`apt-get install -t noble pandoc=1.0`) are not mistaken for package names
+    # (INV-08/INV-09).
+    apt_short_opts_with_arg = set("octa")
+    apt_long_opts_with_arg = {
+        "--option", "--config-file", "--target-release", "--host-architecture",
+        "--default-release",
     }
+
+    def apt_option_needs_arg(token: str) -> bool:
+        if token.startswith("--"):
+            return "=" not in token and token in apt_long_opts_with_arg
+        if token.startswith("-") and len(token) > 1:
+            body = token[1:]
+            for idx, ch in enumerate(body):
+                if ch in apt_short_opts_with_arg:
+                    # arg attached in the same token (`-tnoble`) unless this is the last char
+                    return idx == len(body) - 1
+        return False
 
     def apt_install_arg_spans(text: str) -> list[tuple[int, int]]:
         """Return (start, end) offsets of the arguments after `install` for each
@@ -1465,8 +1558,11 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 if not tm:
                     break
                 tok = tm.group(0)
+                if tok == "--":
+                    pos = tm.end()
+                    continue
                 if tok.startswith("-"):
-                    if "=" not in tok and tok in apt_opt_with_arg:
+                    if apt_option_needs_arg(tok):
                         nm = re.compile(r"\S+").search(args, tm.end())
                         pos = nm.end() if nm else len(args)
                     else:
@@ -1640,7 +1736,8 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # Obfuscated/indirect command execution defeats any pinning gate.
         for pat, label in (
             (r"(?<![A-Za-z0-9_])eval(?![A-Za-z0-9_])", "eval"),
-            (r"\b(?:bash|sh|zsh)\s+-c\b", "shell -c"),
+            (r"\b(?:bash|sh|zsh|dash|ksh|csh|tcsh|fish)\b[^\n;|&]*\s-(?:[A-Za-z]*c[A-Za-z]*|-command)\b", "shell -c"),
+            (r"(?<![A-Za-z0-9_.-])(?:pwsh|powershell)(?![A-Za-z0-9_.-])", "shell -c"),
             (r"(?<![A-Za-z0-9_])base64(?![A-Za-z0-9_])", "base64"),
             (r"(?<![A-Za-z0-9_])(?:curl|wget)(?![A-Za-z0-9_])", "curl/wget download"),
             (r"\bgh\s+repo\s+clone\b", "gh repo clone"),
@@ -1681,18 +1778,45 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             "python3 scripts/check_guide.py",
             "python3 scripts/check_guide.py --test-pdf",
         }
-        for im in re.finditer(
-            r"(?m)(?:^[\s>*-]*(?:-\s+)?(?:run:\s*)?|[;\n|&(]\s*)"
-            r"(?:sudo\s+)?(?:env\s+)?(?:\S*/)?"
-            r"(python|pypy|node|nodejs|perl|ruby|php|lua)[0-9.]*\s+([^\n;|&]*)",
-            text,
-        ):
-            interp, rest = im.group(1), re.sub(r"\s+", " ", im.group(2)).strip()
-            cmdline = f"python3 {rest}".strip()
-            if interp in ("python", "pypy") and cmdline in allowed_interp_cmds:
+        # Any interpreter token anywhere in a command position is rejected unless the
+        # whole command line is one of the two reviewed check_guide.py invocations.
+        # Scanning every token (not only line-start/`run:` anchors) catches flow steps
+        # (`- {run: ...}`), shell keywords (`then`/`do`), and arbitrary wrappers
+        # (`sudo -E`, `env -i`, `command`, `exec`, `timeout`, `nohup`, `nice`, `xargs`,
+        # `stdbuf`, `time`, `!`) without enumerating wrapper options (INV-08).
+        interp_token_re = re.compile(
+            r"(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_.+-]*/)?"
+            r"(luajit|python|pypy|nodejs|node|perl|ruby|php|lua|deno|bun|"
+            r"powershell|pwsh|gawk|mawk|nawk|awk|Rscript)[0-9.]*"
+            r"(?![A-Za-z0-9_.:@-])"
+        )
+        segment_delims = "\n;|&(){},"
+
+        def interpreter_segment(start: int) -> str:
+            seg_start = 0
+            for j in range(start - 1, -1, -1):
+                if text[j] in segment_delims:
+                    seg_start = j + 1
+                    break
+            seg_end = len(text)
+            for j in range(start, len(text)):
+                if text[j] in segment_delims:
+                    seg_end = j
+                    break
+            seg = text[seg_start:seg_end].strip()
+            while True:
+                prev = seg
+                seg = re.sub(r"^(?:-\s+|>\s+|run\s*:\s*)", "", seg).strip()
+                if seg == prev:
+                    break
+            return re.sub(r"\s+", " ", seg)
+
+        for im in interp_token_re.finditer(text):
+            segment = interpreter_segment(im.start())
+            if segment in allowed_interp_cmds:
                 continue
             errors.append(
-                f"{rel}: interpreter invocation `{interp} {rest}` is not in the pinned allowlist "
+                f"{rel}: interpreter invocation `{segment or im.group(0)}` is not in the pinned allowlist "
                 "(inline interpreter execution / arbitrary code execution, INV-08)"
             )
         # `npx` may only invoke the lockfile-pinned `playwright` CLI; any other
@@ -2075,8 +2199,64 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     _strip_quotes(inputs["python-version-file"]), rel, uses_ref, "python-version-file"
                 )
 
+    def fold_flow_lines(raw_text: str) -> list[str]:
+        """Fold multi-line YAML flow `{...}` / `[...]` collections onto one logical line.
+
+        Flow keys (`runs-on:`, `image:`) whose value starts on a continuation line
+        otherwise escape line-oriented checks; block scalars (`run: |`, ...) are
+        left untouched so shell braces/brackets cannot disturb flow tracking.
+        """
+        src_lines = _decode_yaml_escapes(_strip_yaml_comments(raw_text)).splitlines()
+        out: list[str] = []
+        buf = ""
+        depth = 0
+        block_indent: int | None = None
+        for line in src_lines:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+            if block_indent is not None:
+                if not stripped or indent > block_indent:
+                    if buf:
+                        out.append(buf)
+                        buf, depth = "", 0
+                    out.append(line)
+                    continue
+                block_indent = None
+            if depth == 0:
+                if re.search(r":\s*[|>][+-]?\d*\s*$", line):
+                    block_indent = indent
+                    out.append(line)
+                    continue
+                if not stripped:
+                    out.append(line)
+                    continue
+            delta = 0
+            quote = ""
+            for ch in line:
+                if quote:
+                    if ch == quote:
+                        quote = ""
+                    continue
+                if ch in "\"'":
+                    quote = ch
+                elif ch in "{[":
+                    delta += 1
+                elif ch in "}]":
+                    delta -= 1
+            if depth > 0 or delta > 0:
+                buf = f"{buf} {stripped}".strip() if buf else stripped
+                depth += delta
+                if depth <= 0:
+                    out.append(buf)
+                    buf, depth = "", 0
+            else:
+                out.append(line)
+        if buf:
+            out.append(buf)
+        return out
+
     def check_container_refs(raw: str, rel: str, allow_local_dockerfile: bool = False) -> None:
-        text = _decode_yaml_escapes(_strip_yaml_comments(raw))
+        lines = fold_flow_lines(raw)
         images: list[str] = []
 
         def add_image(val: str) -> None:
@@ -2084,17 +2264,39 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             if val and val not in images:
                 images.append(val)
 
-        for line in text.splitlines():
+        for idx, line in enumerate(lines):
             # Block-style `container:` / `image:` keys, including `container: {image: ...}`.
             m = re.match(r"""^\s*['"]?(container|image)['"]?\s*:\s*(.*?)\s*$""", line)
             if m:
-                val = m.group(2)
+                key, val = m.group(1), m.group(2)
                 if val.startswith("{"):
                     flow = parse_flow_mapping(val)
                     if "image" in flow:
                         add_image(flow["image"])
                 elif val:
                     add_image(val)
+                else:
+                    # Multi-line scalar (`image:\n  node:latest`) or nested mapping
+                    # (`container:\n  image: ...`): inspect the next content line.
+                    key_indent = len(line) - len(line.lstrip())
+                    nxt = next((ln for ln in lines[idx + 1:] if ln.strip()), None)
+                    empty_err = (
+                        f"{rel}: `{key}:` must specify a container image pinned by "
+                        "@sha256:<64-hex> digest (INV-08)"
+                    )
+                    if nxt is None or len(nxt) - len(nxt.lstrip()) <= key_indent:
+                        errors.append(empty_err)
+                        continue
+                    nxt_content = nxt.strip()
+                    if re.match(
+                        r"""^['"]?[A-Za-z0-9_-]+['"]?\s*(?::(?:\s|$)|$)""", nxt_content
+                    ):
+                        if key == "image":
+                            # `image:` expects a scalar; a nested mapping is not an image ref.
+                            add_image(nxt_content)
+                        # container child mapping: its own `image:` line is scanned normally
+                    else:
+                        add_image(nxt_content)
             # Inline `image:` inside flow mappings, e.g. a docker action's
             # `runs: {using: docker, image: node:latest}` or a service flow map.
             if "{" in line:
@@ -2118,7 +2320,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # moving references just like unpinned actions (INV-08): the runner
         # image and every apt package must be pinned to an exact version.
         text = _decode_yaml_escapes(_strip_yaml_comments(raw))
-        lines = text.splitlines()
+        lines = fold_flow_lines(raw)
 
         def parse_label_value(val: str) -> list[str]:
             val = val.strip()
@@ -2156,6 +2358,20 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                             break
                         if item.group(2):
                             labels.append(_strip_quotes(item.group(2)))
+                    if not labels:
+                        nxt = next((ln for ln in lines[idx + 1:] if ln.strip()), None)
+                        if nxt is not None:
+                            nxt_indent = len(nxt) - len(nxt.lstrip())
+                            nxt_content = nxt.strip()
+                            if (
+                                nxt_indent > indent
+                                and not nxt_content.startswith("-")
+                                and not re.match(
+                                    r"""^['"]?[A-Za-z0-9_-]+['"]?\s*(?::(?:\s|$)|$)""",
+                                    nxt_content,
+                                )
+                            ):
+                                labels = parse_label_value(nxt_content)
                 check_runs_on_labels(labels)
                 continue
             # Flow-mapping jobs (`evil-job: {runs-on: ubuntu-latest, ...}`) and other
@@ -2171,16 +2387,19 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         for start, end in apt_install_arg_spans(apt_text):
             args = apt_text[start:end]
             pos = 0
+            end_of_opts = False
             while True:
                 tm = re.compile(r"\S+").search(args, pos)
                 if not tm:
                     break
                 token = tm.group(0)
                 pos = tm.end()
-                if token == "--":
-                    break
-                if token.startswith("-"):
-                    if "=" not in token and token in apt_opt_with_arg:
+                if not end_of_opts and token == "--":
+                    # `--` ends option parsing only; following tokens are package names.
+                    end_of_opts = True
+                    continue
+                if not end_of_opts and token.startswith("-"):
+                    if apt_option_needs_arg(token):
                         nm = re.compile(r"\S+").search(args, pos)
                         pos = nm.end() if nm else len(args)
                     continue
@@ -2299,7 +2518,7 @@ def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
 \makeatother
 """
 
-    with tempfile.TemporaryDirectory() as td_str:
+    with _SafeTemporaryDirectory() as td_str:
         td = pathlib.Path(td_str)
         pre_file = td / "pre.tex"
         pre_file.write_text(pre_macros, encoding="utf-8")
@@ -2822,7 +3041,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         if errs:
             failures.extend(f"self-test baseline `--write` failed: {e}" for e in errs)
 
-    with tempfile.TemporaryDirectory() as base_str:
+    with _SafeTemporaryDirectory() as base_str:
         base = pathlib.Path(base_str)
 
         # Positive baseline. If seeding/baseline fails, the real tree already
@@ -4015,7 +4234,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         )
 
         def remove_git_history(d: pathlib.Path) -> None:
-            shutil.rmtree(d / ".git")
+            remove_tree(d / ".git")
 
         expect_fail(
             "neg_git_history_missing",
@@ -4227,6 +4446,168 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "must be pinned by @sha256",
         )
 
+        # 22. Round-10 gate bypasses (Gemini CHANGES_NEEDED on 6259e1e): Lua
+        # level-k long bracket comments/strings, apt `--` option terminator and
+        # bundled short options, flow-step/wrapper/shell -c/missing-interpreter
+        # execution, and multi-line scalar/flow `image:`/`runs-on:` forms.
+        expect_fail(
+            "neg_lua_longbracket_comment",
+            lua_and_tex(
+                "  [0x00F7] = true, -- ÷",
+                "  [0x00F7] = true, -- ÷\n  --[=[\n  [0x2B50] = true,\n  --]=]",
+                '\\XeTeXcharclass"2B50=\\guidesymclass',
+            ),
+            "diverge",
+        )
+        expect_fail(
+            "neg_lua_longbracket_comment_l2",
+            lua_and_tex(
+                "  [0x00F7] = true, -- ÷",
+                "  [0x00F7] = true, -- ÷\n  --[==[\n  [0x2B50] = true,\n  --]==]",
+                '\\XeTeXcharclass"2B50=\\guidesymclass',
+            ),
+            "diverge",
+        )
+        expect_fail(
+            "neg_lua_longbracket_comment_ranges",
+            lua_and_tex(
+                "local SYM_RANGES = {",
+                "local SYM_RANGES = {\n  --[=[\n  { 0x2B50, 0x2B50 },\n  --]=]",
+                '\\XeTeXcharclass"2B50=\\guidesymclass',
+            ),
+            "diverge",
+        )
+        expect_fail(
+            "neg_lua_longbracket_string",
+            lua_and_tex(
+                "  [0x00F7] = true, -- ÷",
+                "  [0x00F7] = true, -- ÷\n  [=[[0x2B50] = true]=],",
+                '\\XeTeXcharclass"2B50=\\guidesymclass',
+            ),
+            "diverge",
+        )
+        for apt_case, apt_cmd, apt_expect in (
+            ("get_dashdash", "sudo apt-get install -y -- pandoc", "apt package `pandoc` must pin an exact version"),
+            ("apt_dashdash", "sudo apt install -y -- pandoc", "apt package `pandoc` must pin an exact version"),
+            ("pinned_then_dashdash", "sudo apt-get install -y pandoc=3.1.3+ds-2 -- evilpkg", "apt package `evilpkg` must pin an exact version"),
+            ("bundled_short_option", "sudo apt-get -yt noble install pandoc", "apt package `pandoc` must pin an exact version"),
+        ):
+            expect_fail(
+                f"neg_wf_apt_{apt_case}",
+                wf_append(f"      - run: {apt_cmd}\n", fname="ci.yml"),
+                apt_expect,
+            )
+        expect_fail(
+            "neg_wf_flow_step_inline_interpreter",
+            wf_append(
+                "      - {run: \"python3 -c 'print(1)'\"}\n", fname="ci.yml"
+            ),
+            "inline interpreter execution",
+        )
+        for wrap_case, wrap_cmd in (
+            ("sudo_e", "sudo -E python3 -c 'print(1)'"),
+            ("env_i", "env -i python3 -c 'print(1)'"),
+            ("command", "command python3 -c 'print(1)'"),
+            ("exec", "exec python3 -c 'print(1)'"),
+            ("timeout", "timeout 5 python3 -c 'print(1)'"),
+            ("nohup", "nohup python3 -c 'print(1)'"),
+            ("nice", "nice -n 5 python3 -c 'print(1)'"),
+        ):
+            expect_fail(
+                f"neg_wf_wrapper_interpreter_{wrap_case}",
+                wf_append(f"      - run: {wrap_cmd}\n", fname="ci.yml"),
+                "inline interpreter execution",
+            )
+        for shell_case, shell_cmd in (
+            ("bash_lc", "bash -lc 'echo 1'"),
+            ("sh_e_c", "sh -e -c 'echo 1'"),
+            ("dash_c", "dash -c 'echo 1'"),
+            ("pwsh_c", "pwsh -c 'Write-Host 1'"),
+        ):
+            expect_fail(
+                f"neg_wf_shell_dash_c_{shell_case}",
+                wf_append(f"      - run: {shell_cmd}\n", fname="ci.yml"),
+                "shell -c",
+            )
+        for interp_case, interp_cmd in (
+            ("awk", "awk 'BEGIN{print 1}'"),
+            ("gawk", "gawk 'BEGIN{print 1}'"),
+            ("luajit", "luajit -e 'print(1)'"),
+            ("deno", "deno eval 'console.log(1)'"),
+            ("bun", "bun -e 'console.log(1)'"),
+        ):
+            expect_fail(
+                f"neg_wf_extra_interpreter_{interp_case}",
+                wf_append(f"      - run: {interp_cmd}\n", fname="ci.yml"),
+                "inline interpreter execution",
+            )
+        expect_fail(
+            "neg_wf_composite_multiline_image_scalar",
+            lambda d: add_composite_action(
+                d,
+                "name: evil\nruns:\n  using: docker\n  image:\n    node:latest\n",
+            ),
+            "must be pinned by @sha256",
+        )
+        expect_fail(
+            "neg_wf_container_multiline_image_scalar",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    container:\n"
+                "      image:\n"
+                "        node:latest\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "must be pinned by @sha256",
+        )
+        expect_fail(
+            "neg_wf_composite_multiline_flow_image",
+            lambda d: add_composite_action(
+                d,
+                "name: evil\nruns: {\n  using: docker, image: node:latest\n}\n",
+            ),
+            "must be pinned by @sha256",
+        )
+        expect_fail(
+            "neg_wf_multiline_flow_runs_on",
+            wf_append(
+                "  evil-job: {\n"
+                "    name: probe, runs-on: ubuntu-latest,\n"
+                "    steps: [{run: echo hi}]\n"
+                "  }\n",
+                fname="ci.yml",
+            ),
+            "runs-on `ubuntu-latest` must pin an exact runner image",
+        )
+        expect_fail(
+            "neg_wf_multiline_list_runs_on",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: [ubuntu-24.04,\n"
+                "      ubuntu-latest]\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "runs-on `ubuntu-latest` must pin an exact runner image",
+        )
+        expect_fail(
+            "neg_wf_multiline_flow_container_image",
+            wf_append(
+                "  evil-job: {\n"
+                "    runs-on: ubuntu-24.04,\n"
+                "    container: {image:\n"
+                "      node:latest},\n"
+                "    steps: [{run: echo hi}]\n"
+                "  }\n",
+                fname="ci.yml",
+            ),
+            "must be pinned by @sha256",
+        )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -4275,12 +4656,51 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             wf_append("      - run: sudo apt-get install -t noble pandoc=3.1.3+ds-2\n", fname="ci.yml"),
         )
         positive_control(
+            "pos_apt_dashdash_pinned",
+            wf_append("      - run: sudo apt-get install -y -- pandoc=3.1.3+ds-2\n", fname="ci.yml"),
+        )
+        positive_control(
+            "pos_check_guide_python_invocation",
+            wf_append("      - run: python3 scripts/check_guide.py\n", fname="ci.yml"),
+        )
+        positive_control(
             "pos_composite_docker_digest",
             lambda d: add_composite_action(
                 d,
                 "name: probe\nruns:\n  using: docker\n  image: docker://alpine@sha256:" + "a" * 64 + "\n",
             ),
         )
+        positive_control(
+            "pos_composite_multiline_flow_digest",
+            lambda d: add_composite_action(
+                d,
+                "name: probe\nruns: {\n  using: docker, image: docker://alpine@sha256:"
+                + "a" * 64 + "\n}\n",
+            ),
+        )
+        positive_control(
+            "pos_runs_on_multiline_flow_exact",
+            wf_append(
+                "  good-job: {\n"
+                "    runs-on: ubuntu-24.04,\n"
+                "    steps: [{run: echo hi}]\n"
+                "  }\n",
+                fname="ci.yml",
+            ),
+        )
+
+        def read_only_tree_cleanup(d: pathlib.Path) -> None:
+            ro = d / "readonly_probe"
+            (ro / "sub").mkdir(parents=True)
+            f = ro / "sub" / "obj"
+            f.write_text("x", encoding="utf-8")
+            os.chmod(f, stat.S_IREAD)
+            os.chmod(ro / "sub", stat.S_IREAD | stat.S_IXUSR)
+            remove_tree(ro)
+            if ro.exists():
+                failures.append("self-test read-only tree cleanup failed to remove the directory")
+
+        read_only_tree_cleanup(base)
 
         for skip_flag in ("--skip", "--skip-self-test"):
             cli_res = subprocess.run(
