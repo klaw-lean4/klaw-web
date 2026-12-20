@@ -1506,20 +1506,229 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2}))", repl, text
         )
 
-    def normalize_cmd_text(text: str) -> str:
-        text = _strip_yaml_comments(text)
-        text = re.sub(r"\\\n\s*", " ", text)  # fold shell line continuations
-        text = _decode_yaml_escapes(text)
-        text = text.replace('"', "").replace("'", "")
-        # The shell removes backslash escapes outside single quotes; unescape them so
-        # `pn\pm dlx`, `g\it -c ...`, `\${rev}` cannot hide command names or variable
-        # references from the gates below (INV-08).
-        while "\\" in text:
-            unescaped = re.sub(r"\\(.)", r"\1", text, flags=re.DOTALL)
-            if unescaped == text:
-                break
-            text = unescaped
-        return text
+    def _decode_yaml_double_quoted_inner(inner: str) -> str:
+        """Decode one layer of YAML double-quoted escapes (`\\\\`, `\\"`, `\\n`, `\\uXXXX`, ...)."""
+        out: list[str] = []
+        i = 0
+        n = len(inner)
+        simple = {
+            "\\": "\\",
+            '"': '"',
+            "/": "/",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "0": "",
+            " ": " ",
+        }
+        while i < n:
+            ch = inner[i]
+            if ch != "\\" or i + 1 >= n:
+                out.append(ch)
+                i += 1
+                continue
+            nxt = inner[i + 1]
+            if nxt in ("x", "u", "U"):
+                width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                hex_part = inner[i + 2:i + 2 + width]
+                if len(hex_part) == width and all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    cp = int(hex_part, 16)
+                    if 0 < cp <= 0x10FFFF:
+                        out.append(chr(cp))
+                        i += 2 + width
+                        continue
+            if nxt == "\n":
+                i += 2
+                while i < n and inner[i] in " \t":
+                    i += 1
+                continue
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            out.append("\\")
+            out.append(nxt)
+            i += 2
+        return "".join(out)
+
+    def _unwrap_yaml_quoted_scalar(val: str) -> str:
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            # Verify closing quote is not escaped.
+            bs = 0
+            k = len(s) - 2
+            while k >= 1 and s[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                return _decode_yaml_double_quoted_inner(s[1:-1])
+        if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+            return s[1:-1].replace("''", "'")
+        return val
+
+    def _blank_flow_step_names(line: str) -> str:
+        """Blank `name: <val>` entries inside `{...}` flow mappings so step/job
+        display names such as `- {name: use-node, run: echo hi}` are not scanned as
+        shell commands while keeping `run:`/`uses:`/`with:`/`container:` intact."""
+        if "{" not in line:
+            return line
+        return re.sub(
+            r"""([\{,]\s*)(['"]?name['"]?\s*:)\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,\}]+)""",
+            r"\1\2 ",
+            line,
+        )
+
+    def _prepare_yaml_for_shell_norm(raw_text: str, *, strip_names: bool = False) -> str:
+        no_comments = _strip_yaml_comments(raw_text)
+        src_lines = no_comments.splitlines()
+        out_lines: list[str] = []
+        in_block = False
+        block_parent_indent = 0
+        block_content_indent: int | None = None
+        key_val_re = re.compile(
+            r"""^(\s*(?:-\s+)?(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[A-Za-z0-9_.-]+)\s*:\s*))(.+)$"""
+        )
+        name_key_re = re.compile(r"""^(\s*(?:-\s+)?)['"]?name['"]?\s*:\s*.*$""")
+
+        for line in src_lines:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip())
+            if in_block:
+                if not stripped:
+                    out_lines.append(line)
+                    continue
+                if block_content_indent is None:
+                    if indent > block_parent_indent:
+                        block_content_indent = indent
+                        out_lines.append(line)
+                        continue
+                    in_block = False
+                elif indent >= block_content_indent:
+                    out_lines.append(line)
+                    continue
+                else:
+                    in_block = False
+                    block_content_indent = None
+
+            if re.search(r":\s*[|>][+-]?\d*\s*$", line):
+                in_block = True
+                dm = re.match(r"^(\s*)-\s+", line)
+                block_parent_indent = len(dm.group(1)) if dm else indent
+                block_content_indent = None
+                out_lines.append(_decode_yaml_escapes(line))
+                continue
+
+            if strip_names and name_key_re.match(line):
+                dm = re.match(r"^(\s*-\s+)", line)
+                out_lines.append((dm.group(1) + "name:") if dm else "")
+                continue
+
+            proc_line = _blank_flow_step_names(line) if strip_names else line
+            if "{" in proc_line:
+                # Decode YAML-quoted scalar values inside flow mappings (`- {run: "..."}`).
+                def _flow_val_repl(fm: re.Match[str]) -> str:
+                    return fm.group(1) + _unwrap_yaml_quoted_scalar(fm.group(2))
+
+                proc_line = re.sub(
+                    r"""([\{,]\s*(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.-]+)\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')""",
+                    _flow_val_repl,
+                    proc_line,
+                )
+                out_lines.append(_decode_yaml_escapes(proc_line))
+                continue
+
+            kvm = key_val_re.match(proc_line)
+            if kvm:
+                prefix = _decode_yaml_escapes(kvm.group(1))
+                val = _unwrap_yaml_quoted_scalar(kvm.group(2))
+                out_lines.append(prefix + val)
+            else:
+                out_lines.append(_decode_yaml_escapes(proc_line))
+        return "\n".join(out_lines)
+
+    def _normalize_shell_quotes_and_escapes(text: str) -> str:
+        """Normalize shell quotes, line continuations, and single-pass backslash escapes.
+
+        - Inside shell single quotes (`'...'`), all characters (including backticks
+          and backslashes) are literal in POSIX sh, so single-quoted backticks
+          (`echo '\\`hi\\`'`) are masked as literal text and backslashes are not folded.
+        - Outside single quotes, backslash escapes are unescaped in ONE pass (POSIX sh
+          semantics): `pn\\pm` -> `pnpm` (caught), while double backslash `pn\\\\pm`
+          unescapes once to literal `pn\\pm` (not over-folded into `pnpm`, INV-08/INV-09).
+        """
+        out: list[str] = []
+        q = ""
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if q == "'":
+                if ch == "'":
+                    q = ""
+                elif ch == "`":
+                    out.append("\x00SQBT\x00")
+                else:
+                    out.append(ch)
+                i += 1
+                continue
+            if q == '"':
+                if ch == '"':
+                    q = ""
+                    i += 1
+                    continue
+                if ch == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    if nxt == "\n":
+                        i += 2
+                        while i < n and text[i] in " \t":
+                            i += 1
+                        out.append(" ")
+                        continue
+                    if nxt == "`":
+                        out.append("\x00SQBT\x00")
+                        i += 2
+                        continue
+                    if nxt == '"':
+                        i += 2
+                        continue
+                    if nxt in ("\\", "$"):
+                        out.append(nxt)
+                        i += 2
+                        continue
+                    out.append("\\")
+                    out.append(nxt)
+                    i += 2
+                    continue
+                out.append(ch)
+                i += 1
+                continue
+            # Unquoted shell context
+            if ch in ("'", '"'):
+                q = ch
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    while i < n and text[i] in " \t":
+                        i += 1
+                    out.append(" ")
+                    continue
+                if nxt == "`":
+                    out.append("\x00SQBT\x00")
+                    i += 2
+                    continue
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def normalize_cmd_text(raw_text: str, *, strip_names: bool = False) -> str:
+        prepared = _prepare_yaml_for_shell_norm(raw_text, strip_names=strip_names)
+        return _normalize_shell_quotes_and_escapes(prepared)
 
     # apt/apt-get options that take a separate argument; parsed so that options placed
     # before the subcommand (`apt-get -y install pandoc`) and bundled short options
@@ -1544,10 +1753,12 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         return False
 
     def apt_install_arg_spans(text: str) -> list[tuple[int, int]]:
-        """Return (start, end) offsets of the arguments after `install` for each
-        apt/apt-get install invocation, regardless of option placement."""
+        """Return (start, end) offsets of the arguments after `install`/`reinstall`
+        for each apt/apt-get/aptitude/nala invocation, regardless of option placement."""
         spans: list[tuple[int, int]] = []
-        for am in re.finditer(r"(?<![A-Za-z0-9_-])apt(?:-get)?\b([^\n;&|]*)", text):
+        for am in re.finditer(
+            r"(?<![A-Za-z0-9_.-])(?:apt(?:-get)?|aptitude|nala)\b([^\n;&|]*)", text
+        ):
             args_start = am.start(1)
             args = am.group(1)
             pos = 0
@@ -1571,7 +1782,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 sub = tok
                 sub_end = tm.end()
                 break
-            if sub == "install":
+            if sub in ("install", "reinstall"):
                 end_trim = len(args.rstrip())
                 spans.append((args_start + sub_end, args_start + end_trim))
         return spans
@@ -1645,10 +1856,19 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             errors.append(f"{rel}: backtick command substitution is forbidden in workflows (INV-08)")
         # `--write` rewrites index/README inside CI, auto-fixing drift so the gate would
         # pass on a modified runner instead of the committed tree (INV-03/INV-10).
-        if re.search(r"(?<![A-Za-z0-9_-])--write(?![A-Za-z0-9_-])", text):
-            errors.append(
-                f"{rel}: CI must not pass `--write` (auto-fix in CI is forbidden; INV-03/INV-10)"
-            )
+        # Only reject `--write` when passed to guide-checking tools (`check_guide`,
+        # `guide-check`, `klaw-tools`), not harmless `echo --write` or unrelated tools.
+        for wseg in re.split(r"[\n;|&()]", text):
+            cseg = re.sub(r"^(?:-\s+|>\s+|run\s*:\s*)+", "", wseg.strip()).strip()
+            if (
+                re.search(r"(?<![A-Za-z0-9_-])--write(?![A-Za-z0-9_-])", cseg)
+                and not re.match(r"^(?:echo|printf)\b", cseg)
+                and re.search(r"(?:check_guide|guide[-_]check|klaw-tools)\b", cseg)
+            ):
+                errors.append(
+                    f"{rel}: CI must not pass `--write` (auto-fix in CI is forbidden; INV-03/INV-10)"
+                )
+                break
         allowed_cmd_subst = "$(git -C ${dest} rev-parse HEAD)"
         for cm in re.finditer(r"\$\([^)]*\)", yaml_expr_free):
             if cm.group(0) != allowed_cmd_subst:
@@ -1734,36 +1954,84 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 )
 
         # Obfuscated/indirect command execution defeats any pinning gate.
+        shell_names_pat = (
+            r"(?:bash|sh|zsh|dash|ksh|ksh93|mksh|pdksh|oksh|lksh|ash|yash|hush|"
+            r"csh|tcsh|fish|elvish|osh|oil)"
+        )
+        wrapper_prefix_pat = (
+            r"(?:(?:sudo|doas|su|sg|env|command|builtin|exec|nohup|setsid|time|"
+            r"stdbuf|nice|ionice|chrt|taskset|flock|watch|parallel|chroot|unshare|"
+            r"nsenter|strace|ltrace)(?:\s+-[A-Za-z0-9]+)*(?:\s+-n\s*\d+)?"
+            r"|timeout(?:\s+-[A-Za-z0-9]+)*(?:\s+\S+)?"
+            r"|xargs(?:\s+-[A-Za-z0-9]+)*)\s+"
+        )
         for pat, label in (
             (r"(?<![A-Za-z0-9_])eval(?![A-Za-z0-9_])", "eval"),
-            (r"\b(?:bash|sh|zsh|dash|ksh|csh|tcsh|fish)\b[^\n;|&]*\s-(?:[A-Za-z]*c[A-Za-z]*|-command)\b", "shell -c"),
             (
-                r"(?:^|[|;&(){},]\s*|-\s+run:\s*|run:\s*|-\s*(?:exec|execdir|ok|okdir)\s+"
-                r"|(?:sudo(?:\s+-[A-Za-z0-9]+)*|env(?:\s+-[A-Za-z0-9]+)*|command|exec|nohup|time|stdbuf(?:\s+-[A-Za-z0-9]+)*|nice(?:\s+-n\s*\d+)?|timeout(?:\s+\S+)?|xargs(?:\s+-[A-Za-z0-9]+)*)\s+)"
-                r"(?:/[A-Za-z0-9_./+-]*/)?(?:[A-Za-z0-9_.]*-)*(?:bash|sh|zsh|dash|ksh|csh|tcsh|fish)"
+                rf"(?<![A-Za-z0-9_.-])(?:/[A-Za-z0-9_./+-]*/)?(?:[A-Za-z0-9_.]*-)*{shell_names_pat}(?:\.exe)?\b[^\n;|&]*\s-(?:[A-Za-z]*c[A-Za-z]*|-command)\b",
+                "shell -c",
+            ),
+            (
+                r"(?:^|[|;&(){},]\s*|-\s+run:\s*|run:\s*|-\s*(?:exec|execdir|ok|okdir)\s+)"
+                rf"(?:{wrapper_prefix_pat})*"
+                rf"(?:/[A-Za-z0-9_./+-]*/)?(?:[A-Za-z0-9_.]*-)*{shell_names_pat}(?:\.exe)?"
                 r"(?=$|[\s;|&(){}<>])",
                 "subshell invocation",
             ),
-            (r"(?<![A-Za-z0-9_.-])(?:pwsh|powershell)(?![A-Za-z0-9_.-])", "shell -c"),
+            (
+                r"(?:^|[|;&(){},]\s*|-\s+run:\s*|run:\s*)"
+                rf"(?:{wrapper_prefix_pat})*"
+                r"(?:busybox\s+(?:sh|ash|hush)|(?:/[A-Za-z0-9_./+-]*/)?script(?:\.exe)?)"
+                r"(?=$|[\s;|&(){}<>])",
+                "subshell invocation",
+            ),
+            (
+                r"(?:^|[\n|;&(){},]\s*|-\s+run:\s*|run:\s*)"
+                rf"(?:{wrapper_prefix_pat})*"
+                r"(?:source|\.)(?=\s+\S)",
+                "subshell invocation",
+            ),
+            (r"(?<![A-Za-z0-9_.-])(?:pwsh|powershell)(?:\.exe)?(?![A-Za-z0-9_.-])", "shell -c"),
             (r"(?<![A-Za-z0-9_])base64(?![A-Za-z0-9_])", "base64"),
             (r"(?<![A-Za-z0-9_])(?:curl|wget)(?![A-Za-z0-9_])", "curl/wget download"),
             (r"\bgh\s+repo\s+clone\b", "gh repo clone"),
             (r"(?:^|[;|&]\s*|run:\s*)(?:sudo\s+)?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?\s+(?:install|clone|fetch)\b", "variable-command install/clone/fetch"),
-            (r"\b(?:pip|pipx)\s+install\b", "pip install"),
+            (r"(?<![A-Za-z0-9_.-])(?:pip[0-9.]*|pipx)(?:\.exe)?\s+install\b", "pip install"),
             (r"(?<![A-Za-z0-9_])pipx\s+run\b", "pipx run (unpinned tool run)"),
+            (r"(?<![A-Za-z0-9_.-])(?:poetry|pdm|pipenv)\s+(?:add|install|run)\b", "unpinned Python package manager"),
+            (r"(?<![A-Za-z0-9_.-])(?:conda|mamba|micromamba|pixi)\s+(?:install|create|run|update|add|global)\b", "conda/mamba install"),
+            (r"(?<![A-Za-z0-9_.-])snap\s+(?:install|refresh)\b", "snap install"),
+            (r"(?<![A-Za-z0-9_.-])flatpak\s+(?:install|update|run)\b", "flatpak install"),
+            (r"(?<![A-Za-z0-9_.-])brew\s+(?:install|upgrade|bundle|tap)\b", "brew install"),
+            (r"(?<![A-Za-z0-9_.-])port\s+install\b", "MacPorts port install"),
+            (r"(?<![A-Za-z0-9_.-])dpkg(?:-deb)?\b[^\n;|&]*\s(?:-[A-Za-z]*[iR][A-Za-z]*|--install|--unpack)\b", "dpkg -i local package install"),
+            (r"(?<![A-Za-z0-9_.-])gdebi\b", "gdebi package install"),
+            (r"(?<![A-Za-z0-9_.-])apk\b[^\n;|&]*\b(?:add|upgrade)\b", "apk add/upgrade"),
+            (r"(?<![A-Za-z0-9_.-])(?:dnf5?|yum|microdnf|tdnf)\b[^\n;|&]*\b(?:install|reinstall|update|upgrade|localinstall)\b", "dnf/yum install"),
+            (r"(?<![A-Za-z0-9_.-])zypper\b[^\n;|&]*\b(?:install|in|update|up)\b", "zypper install"),
+            (r"(?<![A-Za-z0-9_.-])pacman\b[^\n;|&]*\s-(?:[A-Za-z]*[SU][A-Za-z]*|-sync|-upgrade)\b", "pacman install"),
+            (r"(?<![A-Za-z0-9_.-])rpm\b[^\n;|&]*\s-(?:[A-Za-z]*[iU][A-Za-z]*|-install|-upgrade)\b", "rpm install"),
+            (r"(?<![A-Za-z0-9_.-])(?:emerge|xbps-install|pkg_add)\b", "system package install"),
+            (r"(?<![A-Za-z0-9_.-])(?:opkg|pkg)\s+(?:install|add)\b", "pkg/opkg install"),
+            (r"(?<![A-Za-z0-9_.-])(?:nix-env|nix-shell)\b", "nix unpinned environment"),
+            (r"(?<![A-Za-z0-9_.-])nix\s+(?:profile\s+install|run|shell)\b", "nix unpinned package"),
+            (r"(?<![A-Za-z0-9_.-])guix\s+(?:install|package|shell)\b", "guix unpinned package"),
+            (r"(?<![A-Za-z0-9_.-])(?:choco|chocolatey|winget|scoop)\s+install\b", "Windows package install"),
+            (r"(?<![A-Za-z0-9_.-])(?:apt(?:-get)?|aptitude|nala)\b[^\n;|&]*\b(?:upgrade|dist-upgrade|full-upgrade|safe-upgrade)\b", "unpinned apt upgrade"),
             (r"\bnpm\s+(?:install|i|add)\b", "npm install (use npm ci)"),
             (r"(?<![A-Za-z0-9_])npm\s+exec\b", "npm exec (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])npm\s+x\b", "npm x (unpinned remote package)"),
             (r"\b(?:yarn|pnpm)\s+add\b", "yarn/pnpm add"),
-            (r"(?<![A-Za-z0-9_])pnpm\b[^\n;|&]*\bdlx\b", "pnpm dlx (unpinned remote package)"),
-            (r"(?<![A-Za-z0-9_])yarn\b[^\n;|&]*\bdlx\b", "yarn dlx (unpinned remote package)"),
-            (r"(?<![A-Za-z0-9_])corepack\b[^\n;|&]*\bdlx\b", "corepack dlx (unpinned remote package)"),
+            (r"(?<![A-Za-z0-9_\\])pnpm\b[^\n;|&]*\bdlx\b", "pnpm dlx (unpinned remote package)"),
+            (r"(?<![A-Za-z0-9_\\])yarn\b[^\n;|&]*\bdlx\b", "yarn dlx (unpinned remote package)"),
+            (r"(?<![A-Za-z0-9_\\])corepack\b[^\n;|&]*\bdlx\b", "corepack dlx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])bunx(?![A-Za-z0-9_])", "bunx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])uv\s+run\b[^\n;|&]*--with\b", "uv run --with (unpinned dependency fetch)"),
             (r"(?<![A-Za-z0-9_])deno\s+run\b[^\n;|&]*https?://", "deno run remote URL (unpinned remote code)"),
             (r"(?<![A-Za-z0-9_])deno\s+(?:run|install|add)\b[^\n;|&]*(?:npm:|jsr:)", "deno npm:/jsr: remote package (unpinned remote code)"),
             (r"\bgem\s+install\b", "gem install"),
             (r"\bdotnet\s+tool\s+install\b", "dotnet tool install"),
+            (r"(?<![A-Za-z0-9_.-])(?:composer\s+(?:require|global|create-project)|luarocks\s+install|cpanm?\b|helm\s+(?:install|upgrade)|(?:cabal|stack|opam)\s+install)\b", "ecosystem package install"),
             (r"\bgo\s+install\b", "go install"),
             (r"@latest\b", "moving `@latest` package tag"),
             (r"(?<![A-Za-z0-9_])npx\s+(?:--yes|-y)\b", "npx --yes (unpinned remote package)"),
@@ -1773,36 +2041,142 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])rustup\s+override\b", "rustup override (unpinned toolchain override)"),
             (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
         ):
-            if re.search(pat, text):
+            if re.search(pat, text, flags=re.MULTILINE):
                 errors.append(f"{rel}: {label} is forbidden in workflows (unpinned code fetch, INV-08)")
-        # Interpreter invocations are pinned to the only reviewed form
-        # (`python3 scripts/check_guide.py [--test-pdf]`); inline execution
-        # (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, `php -r`, `lua -e`),
-        # stdin scripts (`python3 -`), or any other script/module is arbitrary
-        # code execution just like `eval`/`bash -c` and bypasses the
-        # command-level pinning gate (INV-08).
+
+        # Container CLI (`docker` / `podman` / `nerdctl`) invocations in `run:` steps must
+        # pin any `run`/`pull`/`create` image by `@sha256:<64-hex>` digest and may not run
+        # ad-hoc `build`/`compose` inside workflows (INV-08).
+        docker_opts_with_arg = {
+            "-v", "--volume", "-e", "--env", "--env-file", "-w", "--workdir",
+            "-u", "--user", "-p", "--publish", "-l", "--label", "--name",
+            "--network", "--net", "--entrypoint", "--platform", "--cpus",
+            "--memory", "-m", "--mount", "--pull", "--restart", "--hostname",
+            "-h", "--add-host", "--cap-add", "--cap-drop", "--security-opt",
+            "--shm-size", "--tmpfs", "--ulimit", "--pid", "--ipc", "--uts",
+            "--cgroupns", "--gpus", "--device", "--cidfile", "--log-driver",
+            "--log-opt",
+        }
+        docker_short_with_arg = set("vewulpmh")
+        for dm in re.finditer(r"(?<![A-Za-z0-9_./\\-])(docker|podman|nerdctl)(?:\.exe)?\b([^\n;|&]*)", text):
+            cli_name, drest = dm.group(1), dm.group(2)
+            dtoks = drest.split()
+            di = 0
+            while di < len(dtoks) and dtoks[di].startswith("-"):
+                dt = dtoks[di]
+                if dt in ("-H", "--host", "-c", "--context", "-l", "--log-level", "--config"):
+                    di += 2
+                else:
+                    di += 1
+            if di >= len(dtoks):
+                continue
+            dsub = dtoks[di]
+            di += 1
+            if dsub == "container" and di < len(dtoks):
+                dsub = dtoks[di]
+                di += 1
+            if dsub in ("build", "buildx", "compose"):
+                errors.append(
+                    f"{rel}: `{cli_name} {dsub}` is forbidden in workflows (unpinned container build, INV-08)"
+                )
+                continue
+            if dsub in ("run", "pull", "create"):
+                img_tok: str | None = None
+                while di < len(dtoks):
+                    dt = dtoks[di]
+                    if dt == "--":
+                        di += 1
+                        if di < len(dtoks):
+                            img_tok = dtoks[di]
+                        break
+                    if dt.startswith("--"):
+                        if "=" in dt:
+                            di += 1
+                        elif dt in docker_opts_with_arg:
+                            di += 2
+                        else:
+                            di += 1
+                        continue
+                    if dt.startswith("-") and len(dt) > 1:
+                        short_body = dt[1:]
+                        needs_next = any(
+                            ch in docker_short_with_arg and pos == len(short_body) - 1
+                            for pos, ch in enumerate(short_body)
+                        )
+                        di += 2 if needs_next else 1
+                        continue
+                    img_tok = dt
+                    break
+                if not img_tok or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", img_tok):
+                    errors.append(
+                        f"{rel}: `{cli_name} {dsub}` image `{img_tok or '<missing>'}` must be pinned "
+                        "by @sha256:<64-hex> digest (moving tag is forbidden; INV-08)"
+                    )
+
+        # Interpreter invocations are pinned to the only reviewed forms
+        # (`python3 scripts/check_guide.py [--test-pdf] [--check-pdf]`); inline
+        # execution (`python3 -c`, `node -e`, `R -e`, `julia -e`, `groovy -e`,
+        # `tclsh`, `jshell`, `java Evil.java`, `cmake -P`, `go run`, `pythonw`,
+        # `node.exe`), stdin scripts (`python3 -`), or any other script/module is
+        # arbitrary code execution just like `eval`/`bash -c` (INV-08).
         allowed_interp_cmds = {
             "python3 scripts/check_guide.py",
             "python3 scripts/check_guide.py --test-pdf",
+            "python3 scripts/check_guide.py --check-pdf",
+            "python3 scripts/check_guide.py --test-pdf --check-pdf",
+            "python3 scripts/check_guide.py --check-pdf --test-pdf",
         }
-        # Any interpreter token anywhere in a command position is rejected unless the
-        # whole command line is one of the two reviewed check_guide.py invocations.
-        # Scanning every token (not only line-start/`run:` anchors) catches flow steps
-        # (`- {run: ...}`), shell keywords (`then`/`do`), and arbitrary wrappers
-        # (`sudo -E`, `env -i`, `command`, `exec`, `timeout`, `nohup`, `nice`, `xargs`,
-        # `stdbuf`, `time`, `!`) without enumerating wrapper options (INV-08).
         allowed_hyphen_interp_tokens = {
             "setup-node",
             "setup-python",
             "actions/setup-node",
             "actions/setup-python",
         }
+        interp_names_multi = (
+            r"pythonw|python|pypyw|pypy|jython|micropython|luajit|lua|nodejs|node|"
+            r"ts-node|tsx|perl|ruby|irb|erb|php|deno|bun|powershell|pwsh|cscript|"
+            r"wscript|osascript|gawk|mawk|nawk|awk|Rscript|tclsh|wish|expect|"
+            r"julia|groovy|kotlin|scala|jshell|clojure|clj|babashka|guile|racket|"
+            r"csi|gsi|sbcl|clisp|elixir|iex|escript|erl|xonsh|nushell|nu|octave|swipl"
+        )
         interp_token_re = re.compile(
-            r"(?<![A-Za-z0-9_.])(?:[A-Za-z0-9_.+-]*/)?(?:[A-Za-z0-9_.]*-)*"
-            r"(luajit|python|pypy|nodejs|node|perl|ruby|php|lua|deno|bun|"
-            r"powershell|pwsh|gawk|mawk|nawk|awk|Rscript)[0-9.]*"
+            r"(?<![A-Za-z0-9_./\\-])"
+            r"(?:[A-Za-z]:[\\/][A-Za-z0-9_./\\+-]*|/?(?:[A-Za-z0-9_.+-]+/)+)?"
+            r"(?:"
+            rf"(?:[A-Za-z0-9_.]+-)*(?:{interp_names_multi})[0-9.]*"
+            r"|(?:(?:x86_64|aarch64|arm64|i686|riscv64)(?:-[A-Za-z0-9_.]+)*-)?R"
+            r")"
+            r"(?:\.(?:exe|cmd|bat|bin))?"
             r"(?![A-Za-z0-9_.:@-])"
         )
+        extra_exec_runner_pats = (
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*(?:[A-Za-z0-9_.]+-)*javaw?c?(?:\.exe)?(?=\s|$)",
+                "java/javac execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*cmake(?:\.exe)?\b[^\n;|&]*\s-(?:P|E)\b",
+                "cmake -P/-E script execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*go(?:\.exe)?\s+run\b",
+                "go run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*swift(?:\.exe)?(?=\s|$)",
+                "swift execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*dotnet(?:\.exe)?\s+(?:run|script|exec|fsi)\b",
+                "dotnet script/run execution",
+            ),
+        )
+        for runner_pat, runner_label in extra_exec_runner_pats:
+            if re.search(runner_pat, text):
+                errors.append(
+                    f"{rel}: interpreter invocation `{runner_label}` is not in the pinned allowlist "
+                    "(inline interpreter execution / arbitrary code execution, INV-08)"
+                )
         segment_delims = "\n;|&(){},"
 
         def interpreter_segment(start: int) -> str:
@@ -2287,9 +2661,21 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             if m:
                 key, val = m.group(1), m.group(2)
                 if val.startswith("{"):
-                    flow = parse_flow_mapping(val)
-                    if "image" in flow:
-                        add_image(flow["image"])
+                    if key == "image":
+                        errors.append(
+                            f"{rel}: `image:` must be a scalar container image pinned by "
+                            "@sha256:<64-hex> digest (flow mapping is invalid; INV-08)"
+                        )
+                    else:
+                        flow = parse_flow_mapping(val)
+                        flow_img = _strip_quotes(flow.get("image", "").strip().rstrip(",}"))
+                        if flow_img:
+                            add_image(flow_img)
+                        else:
+                            errors.append(
+                                f"{rel}: `container:` flow mapping must specify an `image:` "
+                                "pinned by @sha256:<64-hex> digest (INV-08)"
+                            )
                 elif val:
                     add_image(val)
                 else:
@@ -2332,15 +2718,78 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                                 errors.append(empty_err)
                     else:
                         add_image(nxt_content)
-            # Inline `image:` inside flow mappings, e.g. a docker action's
-            # `runs: {using: docker, image: node:latest}` or a service flow map.
+            # Inline `container:` / `image:` inside flow mappings, e.g. a docker action's
+            # `runs: {using: docker, image: node:latest}`, a flow job `j: {container: {}}`,
+            # or `j: {container: {options: --privileged}}`.
             if "{" in line:
+                for cm in re.finditer(
+                    r"""(?<![A-Za-z0-9_-])['"]?container['"]?\s*:\s*(\{[^}]*\}|[^\s,}]+)""",
+                    line,
+                ):
+                    before = line[:cm.start()]
+                    if before.count("{") > before.count("}"):
+                        cval = cm.group(1).strip()
+                        if cval.startswith("{"):
+                            cflow = parse_flow_mapping(cval)
+                            cimg = _strip_quotes(cflow.get("image", "").strip().rstrip(",}"))
+                            if cimg:
+                                add_image(cimg)
+                            else:
+                                errors.append(
+                                    f"{rel}: `container:` flow mapping must specify an `image:` "
+                                    "pinned by @sha256:<64-hex> digest (INV-08)"
+                                )
+                        elif cval:
+                            add_image(cval)
                 for fm in re.finditer(
                     r"""(?<![A-Za-z0-9_-])['"]?image['"]?\s*:\s*([^\s,}]+)""", line
                 ):
                     before = line[:fm.start()]
                     if before.count("{") > before.count("}"):
-                        add_image(fm.group(1))
+                        fval = fm.group(1).strip()
+                        if fval.startswith("{"):
+                            errors.append(
+                                f"{rel}: `image:` must be a scalar container image pinned by "
+                                "@sha256:<64-hex> digest (INV-08)"
+                            )
+                        else:
+                            add_image(fval)
+                # Local docker action flow `runs: {using: docker}` missing `image:`.
+                for dm in re.finditer(r"""(?<![A-Za-z0-9_-])['"]?runs['"]?\s*:\s*(\{[^}]*\})""", line):
+                    rflow = parse_flow_mapping(dm.group(1))
+                    if _strip_quotes(rflow.get("using", "")) == "docker":
+                        rimg = _strip_quotes(rflow.get("image", "").strip().rstrip(",}"))
+                        if not rimg:
+                            errors.append(
+                                f"{rel}: docker action `runs:` must specify an `image:` "
+                                "pinned by @sha256:<64-hex> digest (INV-08)"
+                            )
+            mr = re.match(r"""^(\s*)['"]?runs['"]?\s*:\s*$""", line)
+            if mr:
+                r_indent = len(mr.group(1))
+                nxt_r = next((ln for ln in lines[idx + 1:] if ln.strip()), None)
+                if nxt_r is not None and (len(nxt_r) - len(nxt_r.lstrip())) > r_indent:
+                    c_indent = len(nxt_r) - len(nxt_r.lstrip())
+                    is_docker = False
+                    has_r_image = False
+                    for sub_ln in lines[idx + 1:]:
+                        if not sub_ln.strip():
+                            continue
+                        sub_ind = len(sub_ln) - len(sub_ln.lstrip())
+                        if sub_ind <= r_indent:
+                            break
+                        if sub_ind == c_indent:
+                            sc = sub_ln.strip()
+                            um = re.match(r"""^['"]?using['"]?\s*:\s*(.*?)\s*$""", sc)
+                            if um and _strip_quotes(um.group(1)) == "docker":
+                                is_docker = True
+                            if re.match(r"""^['"]?image['"]?\s*:""", sc):
+                                has_r_image = True
+                    if is_docker and not has_r_image:
+                        errors.append(
+                            f"{rel}: docker action `runs:` must specify an `image:` "
+                            "pinned by @sha256:<64-hex> digest (INV-08)"
+                        )
         for image in images:
             if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
                 errors.append(
@@ -2416,11 +2865,36 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     before = line[:fm.start()]
                     if before.count("{") > before.count("}"):
                         check_runs_on_labels(parse_label_value(fm.group(1)))
-        apt_text = normalize_cmd_text(raw)
+                for sm in re.finditer(
+                    r"""(?<![A-Za-z0-9_-])['"]?shell['"]?\s*:\s*("[^"]*"|'[^']*'|[^,}\s]+)""",
+                    line,
+                ):
+                    before = line[:sm.start()]
+                    if before.count("{") > before.count("}"):
+                        sval = _strip_quotes(sm.group(1).strip().rstrip(",}"))
+                        if sval != "bash":
+                            errors.append(
+                                f"{rel}: `shell: {sval or '<empty>'}` is forbidden in workflows "
+                                "(only `shell: bash` is allowed; inline interpreter execution / shell -c, INV-08)"
+                            )
+            ms = re.match(r"""^(\s*)(?:-\s+)?['"]?shell['"]?\s*:\s*(.*?)\s*$""", line)
+            if ms and "{" not in line:
+                s_indent, sval = len(ms.group(1)), _strip_quotes(ms.group(2))
+                if not sval:
+                    nxt_s = next((ln for ln in lines[idx + 1:] if ln.strip()), None)
+                    if nxt_s is not None and (len(nxt_s) - len(nxt_s.lstrip())) > s_indent:
+                        sval = _strip_quotes(nxt_s.strip())
+                if sval != "bash":
+                    errors.append(
+                        f"{rel}: `shell: {sval or '<empty>'}` is forbidden in workflows "
+                        "(only `shell: bash` is allowed; inline interpreter execution / shell -c, INV-08)"
+                    )
+        apt_text = normalize_cmd_text(raw, strip_names=True)
         for start, end in apt_install_arg_spans(apt_text):
             args = apt_text[start:end]
             pos = 0
             end_of_opts = False
+            pkg_count = 0
             while True:
                 tm = re.compile(r"\S+").search(args, pos)
                 if not tm:
@@ -2436,11 +2910,16 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                         nm = re.compile(r"\S+").search(args, pos)
                         pos = nm.end() if nm else len(args)
                     continue
+                pkg_count += 1
                 if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*=[^\s*]+", token):
                     errors.append(
                         f"{rel}: apt package `{token}` must pin an exact version "
                         "(`pkg=version`; unpinned apt install is forbidden; INV-08)"
                     )
+            if pkg_count == 0:
+                errors.append(
+                    f"{rel}: apt install must specify at least one version-pinned `pkg=version` package (INV-08)"
+                )
 
     def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
         for m in re.finditer(r"(?:^|[{,\s-])uses\s*:\s*(\S+)", text, flags=re.MULTILINE):
@@ -2466,12 +2945,13 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     continue
                 action_raw = action_file.read_text(encoding="utf-8")
                 action_norm = normalize_cmd_text(action_raw)
+                action_cmd_norm = normalize_cmd_text(action_raw, strip_names=True)
                 action_rel = f"{local_rel}/{action_file.name}"
                 check_uses(action_norm, action_rel, seen_local | {local_rel})
                 check_step_inputs(action_raw, action_rel)
                 check_container_refs(action_raw, action_rel)
                 check_runner_and_apt(action_raw, action_rel)
-                check_commands(action_norm, action_rel)
+                check_commands(action_cmd_norm, action_rel)
                 continue
             if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
                 errors.append(f"{rel}: action `{ref}` must be pinned to a 40-char commit SHA")
@@ -2480,6 +2960,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         rel = f".github/workflows/{path.name}"
         raw = path.read_text(encoding="utf-8")
         text = normalize_cmd_text(raw)
+        cmd_text = normalize_cmd_text(raw, strip_names=True)
         if "--skip-self-test" in text:
             errors.append(f"{rel}: CI must not pass --skip-self-test")
         if path.name != "guide-pdf.yml" and re.search(r"KLAW_(?:LEAN4|INGEST|PARSER|VERIFY)_REV", text):
@@ -2488,7 +2969,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         check_step_inputs(raw, rel)
         check_container_refs(raw, rel)
         check_runner_and_apt(raw, rel)
-        check_commands(text, rel)
+        check_commands(cmd_text, rel)
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -3047,6 +3528,10 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "## 2. S2\n\n| T | D |\n|---|---|\n| c | d |\n",
                 encoding="utf-8",
             )
+        (td / "docs/guide/CHANGELOG.md").write_text(
+            "# Changelog\n\n## 2026-12-19\n\n- [preface] seed fixture (#12)\n",
+            encoding="utf-8",
+        )
         (td / "docs/guide/README.md").write_text(
             "# Guide\n\n한국어 상세본과 영어 핵심 요약(concise companion) 판본 안내입니다.\n\n"
             f"{TOC_START}\n{TOC_END}\n\n## 언어별 상태\n\n{STATUS_START}\n{STATUS_END}\n",
@@ -4742,6 +5227,147 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "subshell invocation",
             )
 
+        # 24. Round-12 gate hardening (Review A #7889644492 & Review B #7889600988 on d2d2dc0):
+        # (a) expanded package managers (`aptitude`, `nala`, `apt-get upgrade`, `pip3`, `snap`,
+        #     `brew`, `conda`, `dpkg -i`, `apk`, `dnf`, `pacman`, `flatpak`) & container CLIs
+        #     (`docker`/`podman` moving-tag run and `docker build`),
+        # (b) expanded interpreters & suffixes (`tclsh`, `julia`, `R`, `Rscript`, `groovy`,
+        #     `jshell`, `java`, `cmake -P`, `pythonw`, `node.exe`, `guile`, `racket`, `go run`,
+        #     `swift`, `nu`, `xonsh`),
+        # (c) flow `container: {}` / `container: {options: ...}` & docker `runs:` without `image:`,
+        #     non-bash `shell:`, `source`/`.`/`ash`/`mksh`/`setsid`/`script` subshells, and
+        #     YAML-quoted escape/backtick & `klaw-tools guide-check --write` bypasses.
+        for pkg_case, pkg_cmd, pkg_expect in (
+            ("aptitude_unpinned", "sudo aptitude install -y pandoc", "apt package `pandoc` must pin an exact version"),
+            ("aptitude_opt_before", "sudo aptitude -y install pandoc", "apt package `pandoc` must pin an exact version"),
+            ("nala_unpinned", "sudo nala install -y pandoc", "apt package `pandoc` must pin an exact version"),
+            ("apt_upgrade", "sudo apt-get upgrade -y", "unpinned apt upgrade"),
+            ("pip3_install", "pip3 install requests", "pip install"),
+            ("snap_install", "sudo snap install pandoc", "snap install"),
+            ("brew_install", "brew install pandoc", "brew install"),
+            ("conda_install", "conda install -y pandoc", "conda/mamba install"),
+            ("dpkg_install", "sudo dpkg -i pkg.deb", "dpkg -i local package install"),
+            ("apk_add", "apk add pandoc", "apk add/upgrade"),
+            ("dnf_install", "dnf install -y pandoc", "dnf/yum install"),
+            ("pacman_sync", "pacman -S --noconfirm pandoc", "pacman install"),
+            ("flatpak_install", "flatpak install -y flathub org.example.App", "flatpak install"),
+            ("docker_run_latest", "docker run --rm node:latest id", "must be pinned by @sha256:<64-hex> digest"),
+            ("podman_run_tag", "podman run --rm -v /:/host alpine:3.20 id", "must be pinned by @sha256:<64-hex> digest"),
+            ("docker_build", "docker build -t localimg .", "unpinned container build"),
+        ):
+            expect_fail(
+                f"neg_wf_r12_pkg_{pkg_case}",
+                wf_append(f"      - run: {pkg_cmd}\n", fname="ci.yml"),
+                pkg_expect,
+            )
+        for r12_interp_case, r12_interp_cmd in (
+            ("tclsh", "tclsh evil.tcl"),
+            ("julia", "julia -e 'println(1)'"),
+            ("R_upper", "R -e 'cat(1)'"),
+            ("Rscript", "Rscript -e 'cat(1)'"),
+            ("groovy", "groovy -e 'println 1'"),
+            ("jshell", "jshell evil.jsh"),
+            ("java_source", "java Evil.java"),
+            ("cmake_script", "cmake -P evil.cmake"),
+            ("pythonw", "pythonw -c 'print(1)'"),
+            ("node_exe", "node.exe -e 'console.log(1)'"),
+            ("guile", "guile -c '(display 1)'"),
+            ("racket", "racket -e '(+ 1 2)'"),
+            ("go_run", "go run evil.go"),
+            ("swift", "swift -e 'print(1)'"),
+            ("nushell_nu", "nu -c 'echo 1'"),
+            ("xonsh", "xonsh -c 'print(1)'"),
+        ):
+            expect_fail(
+                f"neg_wf_r12_interp_{r12_interp_case}",
+                wf_append(f"      - run: {r12_interp_cmd}\n", fname="ci.yml"),
+                "inline interpreter execution",
+            )
+        expect_fail(
+            "neg_wf_r12_container_flow_empty",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    container: {}\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "`container:` flow mapping must specify an `image:`",
+        )
+        expect_fail(
+            "neg_wf_r12_container_flow_no_image",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    container: {options: --privileged}\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "`container:` flow mapping must specify an `image:`",
+        )
+        expect_fail(
+            "neg_wf_r12_flow_job_container_empty",
+            wf_append(
+                "  evil-job: {runs-on: ubuntu-24.04, container: {}, steps: [{run: echo hi}]}\n",
+                fname="ci.yml",
+            ),
+            "`container:` flow mapping must specify an `image:`",
+        )
+        expect_fail(
+            "neg_wf_r12_docker_runs_flow_missing_image",
+            lambda d: add_composite_action(d, "name: probe\nruns: {using: docker}\n"),
+            "docker action `runs:` must specify an `image:`",
+        )
+        expect_fail(
+            "neg_wf_r12_docker_runs_block_missing_image",
+            lambda d: add_composite_action(d, "name: probe\nruns:\n  using: docker\n"),
+            "docker action `runs:` must specify an `image:`",
+        )
+        expect_fail(
+            "neg_wf_r12_step_shell_python",
+            wf_append(
+                "      - shell: python\n"
+                "        run: print(1)\n",
+                fname="ci.yml",
+            ),
+            "only `shell: bash` is allowed",
+        )
+        for r12_sh_case, r12_sh_cmd, r12_sh_expect in (
+            ("source_stdin", "source /dev/stdin <<< 'id'", "subshell invocation"),
+            ("dot_stdin", ". /dev/stdin <<< 'id'", "subshell invocation"),
+            ("ash_c", "ash -c id", "shell -c"),
+            ("mksh_c", "mksh -c id", "shell -c"),
+            ("setsid_bash", "setsid bash -s <<< 'id'", "subshell invocation"),
+            ("script_qec", "script -qec id /dev/null", "subshell invocation"),
+        ):
+            expect_fail(
+                f"neg_wf_r12_shell_{r12_sh_case}",
+                wf_append(f"      - run: {r12_sh_cmd}\n", fname="ci.yml"),
+                r12_sh_expect,
+            )
+        expect_fail(
+            "neg_wf_r12_yaml_dquote_single_shell_backslash",
+            wf_append('      - run: "pn\\\\pm dlx some-pkg"\n', fname="ci.yml"),
+            "pnpm dlx (unpinned remote package)",
+        )
+        expect_fail(
+            "neg_wf_r12_yaml_squote_unquoted_backtick",
+            wf_append("      - run: 'echo `id`'\n", fname="ci.yml"),
+            "backtick command substitution",
+        )
+        expect_fail(
+            "neg_wf_r12_shell_dquote_backtick",
+            wf_append('      - run: "echo \\"`id`\\""\n', fname="ci.yml"),
+            "backtick command substitution",
+        )
+        expect_fail(
+            "neg_wf_r12_klaw_tools_guide_check_write",
+            wf_append("      - run: klaw-tools guide-check --write\n", fname="ci.yml"),
+            "must not pass `--write`",
+        )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -4877,6 +5503,91 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 fname="ci.yml",
             ),
         )
+        positive_control(
+            "pos_r12_check_guide_check_pdf_flag",
+            wf_append("      - run: python3 scripts/check_guide.py --check-pdf\n", fname="ci.yml"),
+        )
+        positive_control(
+            "pos_r12_aptitude_and_nala_pinned",
+            wf_append(
+                "      - run: |\n"
+                "          sudo aptitude install -y pandoc=3.1.3+ds-2\n"
+                "          sudo nala install -y pandoc=3.1.3+ds-2\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r12_docker_run_pinned_digest_and_flow_container",
+            wf_append(
+                "  good-docker-job:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    container: {image: alpine@sha256:" + "c" * 64 + ", options: --cpus 1}\n"
+                "    steps:\n"
+                "      - run: docker run --rm alpine@sha256:" + "d" * 64 + " echo ok\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r12_echo_write_and_unrelated_tool_write",
+            wf_append(
+                "      - run: |\n"
+                "          echo --write\n"
+                "          custom-formatter --write docs/guide/README.md\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r12_single_quoted_backticks_and_step_names",
+            wf_append(
+                "      - name: use-node\n"
+                "        run: echo '`hi`'\n"
+                '      - name: "R interpreter mention"\n'
+                '        run: "echo \'`hi`\'"\n'
+                "      - {name: use-node, run: echo ok}\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r12_double_backslash_literal_no_over_unescape",
+            wf_append(
+                "      - run: |\n"
+                "          true || pn\\\\pm dlx some-pkg\n"
+                "          echo 'pn\\pm dlx'\n",
+                fname="ci.yml",
+            ),
+        )
+
+        # Verify `--check-pdf` manifest and PDF output validator (negative + positive).
+        pdf_probe_dir = base / "pdf_manifest_probe"
+        shutil.copytree(pos_dir, pdf_probe_dir)
+        if not check_pdf_manifest(pdf_probe_dir):
+            failures.append("self-test `--check-pdf` did not fail when docs/guide/pdf/manifest.json is absent")
+        pdf_out_dir = pdf_probe_dir / "docs" / "guide" / "pdf"
+        pdf_out_dir.mkdir(parents=True, exist_ok=True)
+        for lang in LANGS:
+            (pdf_out_dir / f"klaw-guide-{lang}.pdf").write_bytes(
+                f"%PDF-1.7\n% {lang} guide\n1 0 obj\n<<>>\nendobj\n%%EOF\n".encode("utf-8")
+            )
+        valid_manifest = {
+            lang: {
+                "pdf": f"klaw-guide-{lang}.pdf",
+                "source_sha256": guide_source_hash(pdf_probe_dir, lang),
+            }
+            for lang in LANGS
+        }
+        (pdf_out_dir / "manifest.json").write_text(
+            json.dumps(valid_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        pdf_ok_errs = check_pdf_manifest(pdf_probe_dir)
+        if pdf_ok_errs:
+            failures.append(f"self-test `--check-pdf` valid manifest unexpectedly failed: {pdf_ok_errs}")
+        stale_manifest = dict(valid_manifest)
+        stale_manifest["ko"] = {"pdf": "klaw-guide-ko.pdf", "source_sha256": "0" * 64}
+        (pdf_out_dir / "manifest.json").write_text(
+            json.dumps(stale_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        if not any("stale" in e or "오래됨" in e for e in check_pdf_manifest(pdf_probe_dir)):
+            failures.append("self-test `--check-pdf` did not reject stale source_sha256")
 
         def read_only_tree_cleanup(d: pathlib.Path) -> None:
             ro = d / "readonly_probe"
@@ -4906,6 +5617,151 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
     return failures
 
 
+TEXT_HASH_EXTS = {
+    "md", "markdown", "txt", "tex", "sty", "cls", "lua", "bib", "json", "yaml", "yml", "toml",
+}
+
+
+def _guide_files_sorted(dir_path: pathlib.Path, what: str) -> list[tuple[str, pathlib.Path]]:
+    if not os.path.lexists(dir_path):
+        raise ValueError(f"{what} directory does not exist")
+    st_root = os.lstat(dir_path)
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ValueError(f"{what} must be a real directory (not a symlink)")
+    out: list[tuple[str, pathlib.Path]] = []
+
+    def walk(cur: pathlib.Path, prefix: str) -> None:
+        for ent in os.scandir(cur):
+            rel = f"{prefix}/{ent.name}" if prefix else ent.name
+            st = os.lstat(ent.path)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"{what}{rel}: symlink is forbidden in PDF source input")
+            if stat.S_ISDIR(st.st_mode):
+                walk(pathlib.Path(ent.path), rel)
+            elif stat.S_ISREG(st.st_mode):
+                out.append((rel, pathlib.Path(ent.path)))
+            else:
+                raise ValueError(f"{what}{rel}: non-regular file is forbidden in PDF source input")
+
+    walk(dir_path, "")
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def guide_source_hash(root: pathlib.Path, lang: str) -> str:
+    """Compute the exact `klaw-tools guide-check` SHA-256 over guide sources for `lang`."""
+    guide = root / "docs" / "guide"
+    entries: list[tuple[str, pathlib.Path]] = []
+    for rel, p in _guide_files_sorted(guide / lang, f"docs/guide/{lang}/"):
+        entries.append((f"docs/guide/{lang}/{rel}", p))
+    cl_path = guide / "CHANGELOG.md"
+    if not os.path.lexists(cl_path):
+        raise ValueError("docs/guide/CHANGELOG.md does not exist")
+    cl_st = os.lstat(cl_path)
+    if stat.S_ISLNK(cl_st.st_mode) or not stat.S_ISREG(cl_st.st_mode):
+        raise ValueError("docs/guide/CHANGELOG.md must be a regular non-symlink file")
+    entries.append(("docs/guide/CHANGELOG.md", cl_path))
+    for rel, p in _guide_files_sorted(guide / "tools", "docs/guide/tools/"):
+        entries.append((f"docs/guide/tools/{rel}", p))
+
+    h = hashlib.sha256()
+    for name, path in entries:
+        raw = path.read_bytes()
+        ext = pathlib.PurePosixPath(name).suffix.lstrip(".").lower()
+        content = raw.replace(b"\r\n", b"\n") if ext in TEXT_HASH_EXTS else raw
+        nb = name.encode("utf-8")
+        h.update(b"N" + len(nb).to_bytes(8, "big") + nb + b"C" + len(content).to_bytes(8, "big") + content)
+    return h.hexdigest()
+
+
+def check_pdf_manifest(root: pathlib.Path) -> list[str]:
+    """Verify `docs/guide/pdf/manifest.json` source hashes and PDF outputs (`--check-pdf`)."""
+    issues: list[str] = []
+    pdf_dir = root / "docs" / "guide" / "pdf"
+    man_path = pdf_dir / "manifest.json"
+    if not os.path.lexists(man_path):
+        return ["docs/guide/pdf/manifest.json does not exist (run `klaw-tools guide-build`)"]
+    man_st = os.lstat(man_path)
+    if stat.S_ISLNK(man_st.st_mode) or not stat.S_ISREG(man_st.st_mode):
+        return ["docs/guide/pdf/manifest.json must be a regular non-symlink file"]
+    try:
+        raw = man_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"docs/guide/pdf/manifest.json read failed: {exc}"]
+
+    dup_keys: list[str] = []
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        d: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in d:
+                dup_keys.append(k)
+            d[k] = v
+        return d
+
+    try:
+        man = json.loads(raw, object_pairs_hook=_no_dup_pairs)
+    except json.JSONDecodeError as exc:
+        return [f"docs/guide/pdf/manifest.json invalid JSON: {exc}"]
+    if not isinstance(man, dict):
+        return ["docs/guide/pdf/manifest.json top-level value must be a JSON object"]
+    if dup_keys:
+        return [f"docs/guide/pdf/manifest.json contains duplicate key `{dup_keys[0]}`"]
+
+    seen_names: dict[str, str] = {}
+    seen_realpaths: dict[str, str] = {}
+    for lang in LANGS:
+        ent = man.get(lang)
+        if not isinstance(ent, dict):
+            issues.append(f"docs/guide/pdf/manifest.json missing object entry for `{lang}`")
+            continue
+        try:
+            expected_sha = guide_source_hash(root, lang)
+        except ValueError as exc:
+            issues.append(f"pdf/klaw-guide-{lang}.pdf source hash failed: {exc}")
+            continue
+        if ent.get("source_sha256") != expected_sha:
+            issues.append(
+                f"pdf/klaw-guide-{lang}.pdf is stale relative to current guide sources "
+                f"(manifest={ent.get('source_sha256')}, actual={expected_sha})"
+            )
+        pdf_name = ent.get("pdf", f"klaw-guide-{lang}.pdf")
+        if (
+            not isinstance(pdf_name, str)
+            or not pdf_name
+            or pdf_name.startswith(".")
+            or "/" in pdf_name
+            or "\\" in pdf_name
+            or ".." in pdf_name
+            or not pdf_name.endswith(".pdf")
+        ):
+            issues.append(f"docs/guide/pdf/manifest.json invalid pdf filename for `{lang}`: `{pdf_name}`")
+            continue
+        if pdf_name in seen_names:
+            issues.append(
+                f"docs/guide/pdf/manifest.json duplicate pdf filename `{pdf_name}` ({seen_names[pdf_name]}, {lang})"
+            )
+            continue
+        seen_names[pdf_name] = lang
+        pdf_path = pdf_dir / pdf_name
+        if not os.path.lexists(pdf_path):
+            issues.append(f"pdf/{pdf_name} does not exist")
+            continue
+        pst = os.lstat(pdf_path)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+            issues.append(f"pdf/{pdf_name} must be a regular non-symlink file")
+            continue
+        rp = os.path.realpath(pdf_path)
+        if rp in seen_realpaths and seen_realpaths[rp] != lang:
+            issues.append(f"pdf/{pdf_name} points to the same file as `{seen_realpaths[rp]}`")
+            continue
+        seen_realpaths[rp] = lang
+        data = pdf_path.read_bytes()
+        if not data.startswith(b"%PDF-") or b"%%EOF" not in data:
+            issues.append(f"pdf/{pdf_name} is not a complete PDF (`%PDF-` header or `%%EOF` trailer missing)")
+    return issues
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Check or update docs/guide mechanical invariants.", allow_abbrev=False
@@ -4913,6 +5769,7 @@ def main() -> int:
     ap.add_argument("--root", default=None, help="Repository root (defaults to parent of scripts/)")
     ap.add_argument("--write", action="store_true", help="Regenerate index.json and README.md marker tables")
     ap.add_argument("--test-pdf", action="store_true", help="Run pandoc + XeLaTeX positive/negative regression tests")
+    ap.add_argument("--check-pdf", action="store_true", help="Verify docs/guide/pdf/manifest.json source hashes and PDF outputs")
     args = ap.parse_args()
 
     root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
@@ -4937,6 +5794,8 @@ def main() -> int:
 
     if args.test_pdf:
         errors.extend(run_pdf_regression_tests(root))
+    if args.check_pdf:
+        errors.extend(check_pdf_manifest(root))
 
     if errors:
         for e in errors:
@@ -4947,7 +5806,8 @@ def main() -> int:
     print(
         f"guide check ok ({len(chapters_by_lang['ko'])} ko/en chapter pairs, "
         f"{sum(glossary_tables.get('ko', []))} glossary terms, self-tests ok"
-        f"{', pdf tests ok' if args.test_pdf else ''})"
+        f"{', pdf tests ok' if args.test_pdf else ''}"
+        f"{', pdf manifest ok' if args.check_pdf else ''})"
     )
     return 0
 
