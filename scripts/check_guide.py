@@ -2022,6 +2022,23 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_])npm\s+exec\b", "npm exec (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_])npm\s+x\b", "npm x (unpinned remote package)"),
             (r"\b(?:yarn|pnpm)\s+add\b", "yarn/pnpm add"),
+            (
+                r"(?<![A-Za-z0-9_.-])(?:yarn|pnpm)\b[^\n;|&]*\bglobal\s+(?:add|upgrade|update|up|install|i)\b",
+                "yarn/pnpm global install",
+            ),
+            (
+                r"(?<![A-Za-z0-9_.-])(?:yarn|pnpm)\s+(?:add|install|i|update|up|upgrade)\b[^\n;|&]*\s(?:-[A-Za-z]*g[A-Za-z]*|--global)(?![A-Za-z0-9_-])",
+                "yarn/pnpm global install",
+            ),
+            (
+                r"(?<![A-Za-z0-9_.-])(?:yarn|pnpm)\s+(?:-g|--global)\s+(?:add|install|i|update|up|upgrade)\b",
+                "yarn/pnpm global install",
+            ),
+            (
+                r"(?<![A-Za-z0-9_.-])bun\s+(?:add|install|i)\b[^\n;|&]*\s(?:-g|--global)(?![A-Za-z0-9_-])",
+                "bun global install",
+            ),
+            (r"(?<![A-Za-z0-9_.-])deno\s+install\b", "deno install (unpinned executable install)"),
             (r"(?<![A-Za-z0-9_\\])pnpm\b[^\n;|&]*\bdlx\b", "pnpm dlx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_\\])yarn\b[^\n;|&]*\bdlx\b", "yarn dlx (unpinned remote package)"),
             (r"(?<![A-Za-z0-9_\\])corepack\b[^\n;|&]*\bdlx\b", "corepack dlx (unpinned remote package)"),
@@ -2133,18 +2150,25 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             "actions/setup-python",
         }
         interp_names_multi = (
-            r"pythonw|python|pypyw|pypy|jython|micropython|luajit|lua|nodejs|node|"
-            r"ts-node|tsx|perl|ruby|irb|erb|php|deno|bun|powershell|pwsh|cscript|"
-            r"wscript|osascript|gawk|mawk|nawk|awk|Rscript|tclsh|wish|expect|"
-            r"julia|groovy|kotlin|scala|jshell|clojure|clj|babashka|guile|racket|"
-            r"csi|gsi|sbcl|clisp|elixir|iex|escript|erl|xonsh|nushell|nu|octave|swipl"
+            r"pythonw|python|pypyw|pypy|jython|ironpython|micropython|circuitpython|"
+            r"luajit|lua|fennel|nodejs|node|ts-node|tsx|gjs|qjs|rhino|jjs|hermes|"
+            r"perl|raku|rakudo|ruby|irb|erb|php|hhvm|deno|bun|powershell|pwsh|"
+            r"cscript|wscript|osascript|gawk|mawk|nawk|awk|Rscript|tclsh|jimsh|"
+            r"wish|expect|julia|groovysh|groovy|jbang|kotlin|kotlinc|scala-cli|"
+            r"scala|jshell|clojure|clj|babashka|bb|guile|racket|mzscheme|gosh|"
+            r"scheme|chez|bigloo|janet|hy|csi|gsi|sbcl|clisp|elixir|iex|escript|"
+            r"erl|xonsh|nushell|nu|octave|matlab|swipl|ghci|ghc|runghc|runhaskell|scalac|"
+            r"ocaml|utop|idris|coqtop|maxima|wolframscript|rust-script|coursier|amm"
         )
         interp_token_re = re.compile(
             r"(?<![A-Za-z0-9_./\\-])"
             r"(?:[A-Za-z]:[\\/][A-Za-z0-9_./\\+-]*|/?(?:[A-Za-z0-9_.+-]+/)+)?"
             r"(?:"
             rf"(?:[A-Za-z0-9_.]+-)*(?:{interp_names_multi})[0-9.]*"
-            r"|(?:(?:x86_64|aarch64|arm64|i686|riscv64)(?:-[A-Za-z0-9_.]+)*-)?R"
+            # `R` plus versioned forms (`R4.3`, `R-4.3.0`); the trailing
+            # lookahead keeps `RUSTFLAGS=` and sentence-final `R.` unmatched.
+            r"|(?:(?:x86_64|aarch64|arm64|i686|riscv64)(?:-[A-Za-z0-9_.]+)*-)?"
+            r"R(?:-?[0-9]+(?:\.[0-9]+)*)?"
             r")"
             r"(?:\.(?:exe|cmd|bat|bin))?"
             r"(?![A-Za-z0-9_.:@-])"
@@ -2169,6 +2193,34 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (
                 r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*dotnet(?:\.exe)?\s+(?:run|script|exec|fsi)\b",
                 "dotnet script/run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*zig(?:\.exe)?\s+run\b",
+                "zig run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*crystal(?:\.exe)?\s+(?:run|eval)\b",
+                "crystal run/eval execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*nim(?:\.exe)?\s+(?:r|e)\b",
+                "nim r/e execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*nim(?:\.exe)?\b[^\n;|&]*\s(?:--run|-r)(?![A-Za-z0-9_-])",
+                "nim compile --run execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*gleam(?:\.exe)?\s+(?:run|shell)\b",
+                "gleam run/shell execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*(?:cabal|stack)(?:\.exe)?\s+(?:run|repl|runghc|ghci)\b",
+                "cabal/stack run/repl execution",
+            ),
+            (
+                r"(?<![A-Za-z0-9_./\\-])(?:[A-Za-z0-9_.+-]+/)*lean(?:\.exe)?\b[^\n;|&]*\s--run\b",
+                "lean --run execution",
             ),
         )
         for runner_pat, runner_label in extra_exec_runner_pats:
@@ -2237,6 +2289,22 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 errors.append(
                     f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
                     f"(moving channel is forbidden; got `rustup {sub}{' ' + rest if rest else ''}`)"
+                )
+        # `corepack prepare`/`corepack use` fetch a package manager at run
+        # time, so they may only pin an exact x.y.z version (`yarn@4.5.0`);
+        # moving tags (`yarn@stable`, `pnpm@latest`), major-only pins, and a
+        # bare manager name are forbidden (INV-08). `corepack enable` and the
+        # `corepack <manager> ...` proxy forms are covered by the manager
+        # patterns above (`corepack pnpm dlx`, `corepack pnpm i -g`, ...).
+        for m in re.finditer(r"(?<![A-Za-z0-9_.-])corepack\s+(prepare|use)\b([^\n;|&]*)", text):
+            sub, rest = m.group(1), m.group(2).strip()
+            spec = next((a for a in rest.split() if not a.startswith("-")), None)
+            if spec is None or not re.fullmatch(
+                r"(?:yarn|pnpm|npm)@\d+\.\d+\.\d+(?:\+[A-Za-z0-9.]+)?", spec
+            ):
+                errors.append(
+                    f"{rel}: `corepack {sub}` must pin an exact x.y.z package-manager version "
+                    f"(moving tag is forbidden; got `corepack {sub}{' ' + rest if rest else ''}`)"
                 )
         # Every cargo install (any workflow, any toolchain selector) must pin
         # --rev to the guide variable or a literal 40-hex SHA; --branch/--tag
@@ -5368,6 +5436,70 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "must not pass `--write`",
         )
 
+        # 25. Round-13 gate bypasses (independent re-verification B on 982711c):
+        # (a) global JS package installs (`yarn global add/upgrade`, `pnpm i -g`,
+        #     `pnpm install -g`) and moving-tag `corepack prepare ...@stable`
+        #     slipped past the `yarn|pnpm add`-only pattern,
+        # (b) further interpreters/runners (`ghci`, `runghc`, `ocaml`, `bb`,
+        #     `groovysh`, `jbang`, `zig run`, `crystal run`, `nim r`, `janet`,
+        #     `hy`, `gosh`, `matlab -batch`, versioned `R4.3`) were not in the
+        #     enumerated interpreter list despite the documented claim that
+        #     interpreters are rejected regardless of invocation form.
+        for r13_pkg_case, r13_pkg_cmd, r13_pkg_expect in (
+            ("yarn_global_add", "yarn global add some-pkg", "yarn/pnpm global"),
+            ("yarn_global_upgrade", "yarn global upgrade some-pkg", "yarn/pnpm global"),
+            ("pnpm_i_g", "pnpm i -g some-pkg", "yarn/pnpm global"),
+            ("pnpm_install_g", "pnpm install -g some-pkg", "yarn/pnpm global"),
+            ("pnpm_g_add", "pnpm -g add some-pkg", "yarn/pnpm global"),
+            ("pnpm_add_global_flag", "pnpm add --global some-pkg", "yarn/pnpm global"),
+            ("pnpm_update_g", "pnpm update -g", "yarn/pnpm global"),
+            ("yarn_add_g", "yarn add -g some-pkg", "yarn/pnpm global"),
+            ("corepack_prepare_stable", "corepack prepare yarn@stable --activate", "corepack prepare"),
+            ("corepack_prepare_latest", "corepack prepare pnpm@latest --activate", "corepack prepare"),
+            ("corepack_prepare_no_version", "corepack prepare yarn --activate", "corepack prepare"),
+            ("corepack_use_stable", "corepack use yarn@stable", "corepack use"),
+            ("bun_add_g", "bun add -g some-pkg", "bun global"),
+            ("deno_install", "deno install -g npm:some-pkg", "deno install"),
+        ):
+            expect_fail(
+                f"neg_wf_r13_pkg_{r13_pkg_case}",
+                wf_append(f"      - run: {r13_pkg_cmd}\n", fname="ci.yml"),
+                r13_pkg_expect,
+            )
+        for r13_interp_case, r13_interp_cmd in (
+            ("ghci", "ghci -e 'print 1'"),
+            ("runghc", "runghc Evil.hs"),
+            ("runhaskell", "runhaskell Evil.hs"),
+            ("ocaml", "ocaml evil.ml"),
+            ("utop", "utop -init evil.ml"),
+            ("bb", "bb -e '(println 1)'"),
+            ("groovysh", "groovysh evil.groovy"),
+            ("jbang", "jbang Evil.java"),
+            ("zig_run", "zig run evil.zig"),
+            ("crystal_run", "crystal run evil.cr"),
+            ("crystal_eval", "crystal eval 'puts 1'"),
+            ("nim_r", "nim r evil.nim"),
+            ("nim_e", "nim e evil.nims"),
+            ("janet", "janet -e '(print 1)'"),
+            ("hy", "hy -c '(print 1)'"),
+            ("gosh", "gosh -e '(display 1)'"),
+            ("scheme", "scheme --script evil.scm"),
+            ("matlab_batch", 'matlab -batch "disp(1)"'),
+            ("R_versioned", "R4.3 -e 'cat(1)'"),
+            ("raku", "raku -e 'say 1'"),
+            ("fennel", "fennel -e '(print 1)'"),
+            ("gjs", "gjs -c 'print(1)'"),
+            ("qjs", "qjs -e 'console.log(1)'"),
+            ("lean_run", "lean --run Evil.lean"),
+            ("ghc_e", "ghc -e 'print 1'"),
+            ("scalac", "scalac Evil.scala"),
+        ):
+            expect_fail(
+                f"neg_wf_r13_interp_{r13_interp_case}",
+                wf_append(f"      - run: {r13_interp_cmd}\n", fname="ci.yml"),
+                "inline interpreter execution",
+            )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -5553,6 +5685,27 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "      - run: |\n"
                 "          true || pn\\\\pm dlx some-pkg\n"
                 "          echo 'pn\\pm dlx'\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r13_corepack_prepare_exact_version_and_lockfile_installs",
+            wf_append(
+                "      - run: |\n"
+                "          corepack enable\n"
+                "          corepack prepare yarn@4.5.0 --activate\n"
+                "          pnpm install --frozen-lockfile\n"
+                "          yarn install --immutable\n"
+                "          pnpm run build\n"
+                "          yarn run build\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r13_interpreter_names_in_step_names_only",
+            wf_append(
+                '      - name: "ghci ocaml bb janet hy gosh matlab R4.3 mention"\n'
+                "        run: echo ok\n",
                 fname="ci.yml",
             ),
         )
