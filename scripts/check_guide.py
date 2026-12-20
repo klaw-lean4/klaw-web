@@ -1531,7 +1531,15 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             "run: RUSTFLAGS= cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
             "--rev ${KLAW_LEAN4_REV} klaw-tools --locked",
         }
+        # `pkg=version` arguments of an apt install are version pins, not
+        # shell assignments; only those exact tokens are exempt below.
+        apt_spans = [
+            (m.start(1), m.end(1))
+            for m in re.finditer(r"\bapt(?:-get)?\s+install\b([^\n;&|]*)", text)
+        ]
         for am in re.finditer(r"(^|[\s;|&(])([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", text, flags=re.MULTILINE):
+            if any(start <= am.start(2) < end for start, end in apt_spans):
+                continue
             assigned = am.group(2)
             line_start = text.rfind("\n", 0, am.start(2)) + 1
             line_end = text.find("\n", am.end(2))
@@ -1955,10 +1963,10 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     )
             if "node-version" in inputs and "setup-node" in uses_ref:
                 nv = _strip_quotes(inputs["node-version"])
-                if not re.fullmatch(r"\d+(?:\.\d+){0,2}", nv):
+                if not re.fullmatch(r"\d+\.\d+\.\d+", nv):
                     errors.append(
                         f"{rel}: `uses: {uses_ref}` with.node-version `{nv}` must pin an exact "
-                        "numeric version (moving version is forbidden)"
+                        "numeric x.y.z version (moving version is forbidden)"
                     )
             if "node-version-file" in inputs and "setup-node" in uses_ref:
                 _check_version_file(
@@ -1995,6 +2003,46 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     errors.append(
                         f"{rel}: container image `{image}` must be pinned by @sha256:<64-hex> "
                         "digest (moving tag is forbidden; INV-08)"
+                    )
+
+    def check_runner_and_apt(raw: str, rel: str) -> None:
+        # Moving runner labels (ubuntu-latest) and unpinned apt packages are
+        # moving references just like unpinned actions (INV-08): the runner
+        # image and every apt package must be pinned to an exact version.
+        text = _decode_yaml_escapes(_strip_yaml_comments(raw))
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            m = re.match(r"^(\s*)runs-on\s*:\s*(.*?)\s*$", line)
+            if not m:
+                continue
+            indent, val = len(m.group(1)), m.group(2)
+            labels: list[str] = []
+            if val.startswith("["):
+                labels = [_strip_quotes(p.strip()) for p in val.strip("[]").split(",") if p.strip()]
+            elif val:
+                labels = [_strip_quotes(val)]
+            else:
+                for nxt in lines[idx + 1:]:
+                    item = re.match(r"^(\s*)-\s*(\S+)\s*$", nxt)
+                    if not item or len(item.group(1)) <= indent:
+                        break
+                    labels.append(_strip_quotes(item.group(2)))
+            if "self-hosted" in labels:
+                continue
+            for label in labels:
+                if not re.fullmatch(r"(?:ubuntu-\d{2}\.\d{2}|windows-\d{4}|macos-\d+(?:\.\d+)?)", label):
+                    errors.append(
+                        f"{rel}: runs-on `{label}` must pin an exact runner image "
+                        "(e.g. ubuntu-24.04; moving `-latest` labels are forbidden; INV-08)"
+                    )
+        for m in re.finditer(r"\bapt(?:-get)?\s+install\b([^\n;&|]*)", normalize_cmd_text(raw)):
+            for token in m.group(1).split():
+                if token.startswith("-"):
+                    continue
+                if not re.fullmatch(r"[a-z0-9][a-z0-9+.-]*=[^\s*]+", token):
+                    errors.append(
+                        f"{rel}: apt package `{token}` must pin an exact version "
+                        "(`pkg=version`; unpinned apt install is forbidden; INV-08)"
                     )
 
     def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
@@ -2040,6 +2088,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         check_uses(text, rel, frozenset())
         check_step_inputs(raw, rel)
         check_container_refs(raw, rel)
+        check_runner_and_apt(raw, rel)
         check_commands(text, rel)
 
 
@@ -3258,7 +3307,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "          node-version: latest\n",
                 fname="ci.yml",
             ),
-            "with.node-version `latest` must pin an exact numeric version",
+            "with.node-version `latest` must pin an exact numeric x.y.z version",
         )
         expect_fail(
             "neg_wf_cargo_binstall",
@@ -3787,6 +3836,35 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 fname="ci.yml",
             ),
             "must be pinned by @sha256",
+        )
+        expect_fail(
+            "neg_wf_runs_on_latest",
+            wf_append(
+                "  evil-job:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo hi\n",
+                fname="ci.yml",
+            ),
+            "runs-on `ubuntu-latest` must pin an exact runner image",
+        )
+        expect_fail(
+            "neg_wf_node_version_major_only",
+            wf_append(
+                "      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020\n"
+                "        with:\n"
+                "          node-version: '22'\n",
+                fname="ci.yml",
+            ),
+            "with.node-version `22` must pin an exact numeric x.y.z version",
+        )
+        expect_fail(
+            "neg_wf_apt_unpinned",
+            wf_append(
+                "      - run: sudo apt-get install -y --no-install-recommends pandoc\n",
+                fname="ci.yml",
+            ),
+            "apt package `pandoc` must pin an exact version",
         )
 
         def remove_git_history(d: pathlib.Path) -> None:
