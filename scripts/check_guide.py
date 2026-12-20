@@ -2122,7 +2122,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 continue
             dsub = dtoks[di]
             di += 1
-            if dsub in ("container", "image") and di < len(dtoks):
+            if dsub in ("container", "image", "builder") and di < len(dtoks):
                 dsub = dtoks[di]
                 di += 1
             if dsub in ("build", "buildx", "compose"):
@@ -2131,13 +2131,11 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 )
                 continue
             if dsub in ("run", "pull", "create"):
-                img_tok: str | None = None
+                img_toks: list[str] = []
                 while di < len(dtoks):
                     dt = dtoks[di]
                     if dt == "--":
-                        di += 1
-                        if di < len(dtoks):
-                            img_tok = dtoks[di]
+                        img_toks.extend(dtoks[di + 1:])
                         break
                     if dt.startswith("--"):
                         if "=" in dt:
@@ -2155,13 +2153,25 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                         )
                         di += 2 if needs_next else 1
                         continue
-                    img_tok = dt
-                    break
-                if not img_tok or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", img_tok):
+                    img_toks.append(dt)
+                    di += 1
+                    if dsub != "pull":
+                        # run/create: first positional is the image, the
+                        # rest is the container command.
+                        break
+                # pull: EVERY positional is an image and must be pinned.
+                checked_imgs = img_toks if dsub == "pull" else img_toks[:1]
+                if not checked_imgs:
                     errors.append(
-                        f"{rel}: `{cli_name} {dsub}` image `{img_tok or '<missing>'}` must be pinned "
+                        f"{rel}: `{cli_name} {dsub}` image `<missing>` must be pinned "
                         "by @sha256:<64-hex> digest (moving tag is forbidden; INV-08)"
                     )
+                for img_tok in checked_imgs:
+                    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", img_tok):
+                        errors.append(
+                            f"{rel}: `{cli_name} {dsub}` image `{img_tok}` must be pinned "
+                            "by @sha256:<64-hex> digest (moving tag is forbidden; INV-08)"
+                        )
 
         # Interpreter invocations are pinned to the only reviewed forms
         # (`python3 scripts/check_guide.py [--test-pdf] [--check-pdf]`); inline
@@ -2327,11 +2337,45 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: npx --package is forbidden (unpinned remote package, INV-08); got `npx {m.group(1).strip()}`"
                 )
                 continue
+            # Tokenize options before the package so a value option
+            # (`--cache playwright some-pkg`) cannot make its value look
+            # like the pinned package; unknown options fail closed.
+            npx_opts_with_arg = {
+                "--cache", "--prefix", "-w", "--workspace", "--registry",
+                "--userconfig", "--globalconfig", "--loglevel", "--tag",
+                "--otp", "--script-shell", "--node-options",
+                "--install-strategy", "--save-prefix",
+            }
+            npx_flag_only = {
+                "--no-install", "--ignore-existing", "-q", "--quiet",
+                "--silent", "-s", "--verbose", "--offline",
+                "--prefer-offline", "--foreground-scripts",
+                "--ignore-scripts", "--no-audit", "--no-fund", "--yes",
+                "-y", "--version", "-v", "--help", "-h",
+            }
             pre_pkg_args = []
-            for a in npx_args:
+            pkg = None
+            ni = 0
+            while ni < len(npx_args):
+                a = npx_args[ni]
                 if not a.startswith("-"):
+                    pkg = a
                     break
                 pre_pkg_args.append(a)
+                if "=" in a:
+                    ni += 1
+                    continue
+                if a in npx_opts_with_arg:
+                    ni += 2
+                    continue
+                if a in npx_flag_only or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a):
+                    ni += 1
+                    continue
+                errors.append(
+                    f"{rel}: npx option `{a}` is not in the pinned allowlist "
+                    "(unknown npx options fail closed, INV-08)"
+                )
+                ni += 1
             if any(
                 a in ("-c", "--call", "--shell-auto-fallback")
                 or a.startswith("--call=")
@@ -2342,7 +2386,6 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: npx --call is forbidden (arbitrary shell execution, INV-08); got `npx {m.group(1).strip()}`"
                 )
                 continue
-            pkg = next((a for a in npx_args if not a.startswith("-")), None)
             if pkg is None or pkg != "playwright":
                 errors.append(
                     f"{rel}: npx may only run the lockfile-pinned `playwright` CLI "
@@ -2368,7 +2411,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             rest_toks = toks[idx + 1:]
             positional = [t for t in rest_toks if not t.startswith("-")]
             if sub in ("default", "update"):
-                channel = positional[0] if positional else None
+                channel = positional[0] if len(positional) == 1 else None
                 if channel is None or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
                     errors.append(
                         f"{rel}: `rustup {sub}` must pin an exact x.y.z toolchain version "
@@ -2955,6 +2998,50 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: every `cargo install` must pass `--locked` "
                     f"(unpinned dependency resolution is forbidden, INV-08); got `cargo install {args}`"
                 )
+            # Install options are allowlisted too: `--config` can inject a
+            # rustc-wrapper command and `--index`/`--registry` redirect the
+            # fetch, so unknown options fail closed (INV-08).
+            cargo_install_opts_with_arg = {
+                "--git", "--rev", "--branch", "--tag", "--path", "--root",
+                "--target", "--features", "-F", "--profile", "--bin",
+                "--example", "--message-format", "--color", "--jobs", "-j",
+                "--target-dir", "--version", "--list",
+            }
+            cargo_install_flag_only = {
+                "--locked", "--frozen", "--offline", "--all-features",
+                "--no-default-features", "--bins", "--examples", "--verbose",
+                "-v", "--quiet", "-q", "--force", "-f", "--debug",
+                "--timings", "--future-incompat-report",
+            }
+            ci = idx + 1
+            while ci < len(toks):
+                tok = toks[ci]
+                if not tok.startswith("-"):
+                    ci += 1
+                    continue
+                if "=" in tok:
+                    opt_name = tok.split("=", 1)[0]
+                    if opt_name not in cargo_install_opts_with_arg:
+                        errors.append(
+                            f"{rel}: `cargo install` option `{opt_name}` is not in the pinned allowlist "
+                            "(config/registry injection is forbidden, INV-08)"
+                        )
+                    ci += 1
+                    continue
+                if tok in cargo_install_opts_with_arg:
+                    ci += 2
+                    continue
+                if tok in cargo_install_flag_only or (
+                    re.fullmatch(r"-[A-Za-z]+", tok)
+                    and all(f"-{ch}" in cargo_install_flag_only for ch in tok[1:])
+                ):
+                    ci += 1
+                    continue
+                errors.append(
+                    f"{rel}: `cargo install` option `{tok}` is not in the pinned allowlist "
+                    "(config/registry injection is forbidden, INV-08)"
+                )
+                ci += 1
         if re.search(r"--branch(?:=|\s)", text):
             errors.append(f"{rel}: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
         # git commands are tokenized so global options (`--no-pager`, `-P`,
@@ -2967,7 +3054,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # stash/clean/apply/branch/tag/pull/switch/submodule/config) is forbidden.
         git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
         allowed_git_c_targets = {"/tmp/guide-workspace", "${dest}"}
-        for gm in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*git(?![A-Za-z0-9_@])", text):
+        for gm in re.finditer(r"(?<![A-Za-z0-9_@.-])(?:[A-Za-z0-9_.+-]+/)*git(?![A-Za-z0-9_@])", text):
             rest = text[gm.end():]
             seg = re.split(r"[\n;|&)]", rest, maxsplit=1)[0]
             toks = seg.split()
@@ -3038,15 +3125,31 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                     f"{rel}: `git {sub}` pager/external-diff options are forbidden "
                     "in workflows (arbitrary program execution, INV-08)"
                 )
-            elif sub == "config":
-                errors.append(f"{rel}: `git config` is forbidden in workflows (git config injection, INV-08)")
             elif sub in (
-                "pull", "switch", "submodule", "reset", "restore", "merge", "rebase",
-                "cherry-pick", "worktree", "stash", "clean", "apply", "branch", "tag",
-                "ls-remote", "archive", "daemon", "send-email", "imap-send",
-                "svn", "p4", "credential",
+                # Read-only porcelain/plumbing used by the workflows. Every
+                # other git subcommand fails closed: `difftool`/`mergetool`/
+                # `bisect run` execute arbitrary programs, `fetch-pack` and
+                # friends fetch unpinned objects, `config` injects config,
+                # and ref-taking porcelain (pull/reset/merge/...) moves refs
+                # to unpinned states (INV-08).
+                "grep", "log", "show", "diff", "blame", "status", "rev-parse",
+                "ls-files", "ls-tree", "cat-file", "describe", "shortlog",
+                "name-rev", "merge-base", "diff-tree", "diff-index",
+                "diff-files", "for-each-ref", "rev-list", "count-objects",
+                "var", "check-ref-format", "hash-object",
             ):
-                errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
+                pass
+            elif sub == "init":
+                if re.search(r"(?:^|\s)(?:--template(?:=|\s)|-c\S*|--config(?:=|\s))", args):
+                    errors.append(
+                        f"{rel}: `git init` template/config options are forbidden "
+                        f"(hook injection, INV-08); got `git init {args}`"
+                    )
+            else:
+                errors.append(
+                    f"{rel}: `git {sub}` is not in the pinned allowlist "
+                    "(arbitrary program execution / unpinned fetch, INV-08)"
+                )
 
     def _strip_quotes(v: str) -> str:
         v = v.strip()
@@ -4750,7 +4853,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         expect_fail(
             "neg_wf_git_reset_hard",
             wf_append("      - run: git reset --hard origin/develop\n", fname="ci.yml"),
-            "`git reset` is forbidden",
+            "`git reset` is not in the pinned allowlist",
         )
 
         def add_composite_unpinned_run(d: pathlib.Path) -> None:
@@ -4857,7 +4960,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         expect_fail(
             "neg_wf_git_global_option_reset",
             wf_append("      - run: git -P reset --hard origin/develop\n", fname="ci.yml"),
-            "`git reset` is forbidden",
+            "`git reset` is not in the pinned allowlist",
         )
         expect_fail(
             "neg_wf_git_unknown_global_option",
@@ -5108,7 +5211,7 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
         expect_fail(
             "neg_wf_git_config_global_subcommand",
             wf_append("      - run: git config --global core.fsmonitor /evil\n", fname="ci.yml"),
-            "`git config` is forbidden in workflows (git config injection, INV-08)",
+            "`git config` is not in the pinned allowlist",
         )
         expect_fail(
             "neg_wf_pnpm_dlx",
@@ -6317,6 +6420,45 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 r15b_expect,
             )
 
+        # 29. Round-16 residual: value-option values must not pose as the
+        # pinned package (`npx --cache playwright some-pkg`), extra rustup
+        # channels, git subcommands outside the read-only allowlist
+        # (`difftool`/`bisect run`/`fetch-pack`), `cargo install` config /
+        # registry options, `docker builder build`, and every `pull` image.
+        for r16_case, r16_cmd, r16_expect in (
+            ("npx_cache_value_pkg", "npx --cache playwright some-pkg", "npx may only run"),
+            ("npx_prefix_value_pkg", "npx --prefix playwright some-pkg", "npx may only run"),
+            ("rustup_update_extra", "rustup update 1.100.1 stable", "rustup update"),
+            ("rustup_default_extra", "rustup default 1.100.1 nightly", "rustup default"),
+            ("git_difftool", "git difftool -y -x frobnicate HEAD", "git difftool"),
+            ("git_bisect_run", "git bisect run frobnicate", "git bisect"),
+            ("git_mergetool", "git mergetool -y", "git mergetool"),
+            ("git_fetch_pack", "git fetch-pack --all https://example.com/x.git", "git fetch-pack"),
+            (
+                "cargo_install_config",
+                "cargo install --git https://example.com/x --rev " + "a" * 40
+                + " some-tool --locked --config build.rustc-wrapper=frobnicate",
+                "cargo install",
+            ),
+            (
+                "cargo_install_index",
+                "cargo install --index https://example.com/index --git "
+                "https://example.com/x --rev " + "a" * 40 + " some-tool --locked",
+                "cargo install",
+            ),
+            ("docker_builder_build", "docker builder build .", "docker build"),
+            (
+                "docker_pull_multi",
+                "docker pull alpine@sha256:" + "a" * 64 + " ubuntu:latest",
+                "must be pinned by @sha256",
+            ),
+        ):
+            expect_fail(
+                f"neg_wf_r16_{r16_case}",
+                wf_append(f"      - run: {r16_cmd}\n", fname="ci.yml"),
+                r16_expect,
+            )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -6581,6 +6723,19 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "          /usr/bin/docker run --rm alpine@sha256:" + "f" * 64 + " echo ok\n"
                 "          sort docs/guide/README.md\n"
                 "          git grep pattern\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r16_readonly_git_and_pinned_forms",
+            wf_append(
+                "      - run: |\n"
+                "          git status --porcelain\n"
+                "          git log --oneline -1\n"
+                "          git diff --stat\n"
+                "          npx playwright --version\n"
+                "          rustup update 1.100.1\n"
+                "          docker pull alpine@sha256:" + "a" * 64 + "\n",
                 fname="ci.yml",
             ),
         )
