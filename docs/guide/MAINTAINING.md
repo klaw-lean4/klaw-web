@@ -13,10 +13,10 @@ order: 6                  # 파일 이름의 번호와 같아야 함
 lang: ko                  # ko 또는 en (디렉터리와 같아야 함)
 title: 파이프라인 한 바퀴
 summary: 한 줄 요약 (색인과 차례에 쓰임)
-updated: 2026-12-10       # 내용을 마지막으로 원문·코드와 대조한 날
-basis_commit: a43b421102dd # 그때 대조한 코드의 커밋 (git rev-parse --short=12 HEAD)
+updated: 2026-12-19       # 내용을 마지막으로 원문·코드와 대조한 날
+basis_commit: d2866da6823b # 그때 대조한 코드의 커밋 (git rev-parse --short=12 HEAD)
 sources:                  # 이 장이 설명하는 소스 파일·디렉터리 (저장소 루트 기준)
-  - ksem/klawc.py
+  - crates/klaw-build/src/main.rs
 keywords:
   - 파이프라인
 ---
@@ -33,11 +33,11 @@ keywords:
 
 ## 2. 코드를 바꾼 사람이 할 일
 
-1. `rust/target/release/klaw-tools guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
-2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 고칠 것이 없으면 그대로 두어도 되지만, 대조했다는 뜻으로 `updated`·`basis_commit`을 올립니다.
+1. `klaw-tools guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
+2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 한국어판(`ko/`)은 상세 해설판, 영어판(`en/`)은 핵심 요약(축약) 대조판이므로 범위 차이는 `README.md`의 언어별 상태표에 투명하게 드러내되, 두 언어의 `updated`·`basis_commit`·명령·수치는 함께 맞춥니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
-4. `rust/target/release/klaw-tools guide-check --write` 로 색인과 차례를 다시 만듭니다.
-5. `rust/target/release/klaw-tools guide-check` 가 `ok`인지 확인합니다(기본 실행과 CI는 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; PDF 빌드 뒤 CI는 `--check-pdf`로 해시 일치까지 확인하며, 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `rust/target/release/klaw-tools guide-build`를 돌립니다.
+4. `python3 scripts/check_guide.py --write` 및 `klaw-tools guide-check --write` 로 색인, 주 차례, 언어별 갱신일·분량 대조표를 다시 만듭니다.
+5. `python3 scripts/check_guide.py` 와 `klaw-tools guide-check` 가 통과하는지 확인합니다(기본 실행과 CI는 표 열 수·제목 단계/중복 앵커·퇴역 경로·용어집 행 대칭·기호표 정합과 색인 일치를 실패 게이트로 검사합니다; PDF 빌드 뒤 CI는 `python3 scripts/check_guide.py --test-pdf` 및 `--check-pdf`로 누락 글자(`Missing character`, `\tracinglostchars=3`)와 해시 일치까지 확인합니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 `docs/guide/**` 변경 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `klaw-tools guide-build`를 돌립니다.
 
 ## 3. 새 장을 더할 때
 
@@ -65,8 +65,8 @@ keywords:
 
 ## 6. 에이전트를 위한 요약
 
-- 색인: `docs/guide/index.json` → `source_to_chapters["ksem/klawc.py"]` 처럼 찾습니다.
-- 검사: `rust/target/release/klaw-tools guide-check` (실패 = 형식·짝·색인·차례 표지 불일치, 경고 = 신선도·PDF).
+- 색인: `docs/guide/index.json` → `source_to_chapters["crates/klaw-build/src/main.rs"]` 처럼 찾습니다.
+- 검사: `python3 scripts/check_guide.py` 및 `klaw-tools guide-check` (실패 = 형식·짝·색인·차례·표 열·중복 제목 앵커·퇴역 경로·기호표 불일치, 경고 = 신선도·PDF).
 - 해설서 갱신은 실행 파이프라인과 무관합니다. 해설서를 이유로 코드나 Lean을 바꾸지 않습니다.
 - 해설서 문장은 LLM이 초안을 써도 되지만, 수치·파일 경로·정리 이름은 반드시 저장소에서 다시 확인합니다.
 
@@ -75,6 +75,6 @@ keywords:
 ## English summary
 
 - Every chapter starts with the front matter above; it is the single source of truth for `index.json` and the table of contents.
-- After changing code, run `rust/target/release/klaw-tools guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `--write`, and rebuild PDFs with `rust/target/release/klaw-tools guide-build` if you can.
+- After changing code, run `klaw-tools guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `python3 scripts/check_guide.py --write` (or `klaw-tools guide-check --write`), verify `python3 scripts/check_guide.py`, and rebuild PDFs with `klaw-tools guide-build` if you can.
 - Follow the repository rules: factual, value-neutral statements only; official legal sources only; do not inflate grades.
 - Avoid GitHub-only markdown (alerts, `<details>`, mermaid) and `$` math, since the same sources are typeset to PDF.

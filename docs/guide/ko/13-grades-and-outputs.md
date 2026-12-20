@@ -4,15 +4,15 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-18
-basis_commit: 75e000beaa1b
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - docs/REVIEW.md
-  - rust/klaw-build/src/main.rs
-  - rust/klaw-tables/src/kdeleg.rs
-  - rust/klaw-audit/src/main.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-tools/src/render_review.rs
+  - crates/klaw-build/src/main.rs
+  - crates/klaw-tables/src/kdeleg.rs
+  - crates/klaw-audit/src/main.rs
+  - crates/klaw-norm/src/main.rs
+  - crates/klaw-tools/src/render_review.rs
 keywords:
   - 등급
   - 출력 파일
@@ -48,7 +48,7 @@ keywords:
 | 파일 | 내용 |
 |---|---|
 | `summary.json` | 전체 통계: 법령 수, 인용 수와 상태별 수(`refs_ok`·`refs_external`·`refs_fault`·`refs_unverifiable`·`refs_ambig`), 준용·`deleg`·`detc_*` 집계, `check_faults`(검사 단계 결함 수)와 `treaty_faults`, `faults_total`, 진단 종류별 `faults`, `roundtrip_checked` / `roundtrip_ok` 등 |
-| `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `faults.jsonl` | 구조 검사(`crates/klaw-check`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
 | `expiry.jsonl` | 부칙이 정한 조항별 효력 기한 문장(#214): 조항에 이은 것(`linked: true`, 기한·부칙 공포일·개정 표지)과 잇지 않은 것(이유 `why`). 집계는 `summary.json`의 `expiry`, 기한이 지난 것의 신호 `provisionExpired`(M)는 `faults.jsonl`에 |
 | `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
 | `treaty_cites.jsonl` | 법령이 인용한 조약의 조와 조약 원문에 이은 상태(#188). 신호 `treatyCiteMissing`(M)은 `faults.jsonl`에 |
@@ -68,13 +68,13 @@ keywords:
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
 | `deleg.jsonl` | 따옴표 위임 문구마다 인용 위치와 판정(`exact`·`misplaced`·`drift`·`noDeleg`), 표기 차이(`spelling`), 시행일 어긋남(`skew`), 등급(위임 문언 없음은 A, 시행일이 기준일 뒤거나 다른 판정은 M) (#205) |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
-| `build_stages.json` | `klawc.py` 단계별 실행 시간, 중단·완료 상태, 단계가 끝난 뒤의 메모리(`mem`: 주 프로세스 RSS·최고 RSS, 작업자 최고 RSS, cgroup 현재·최고치)와 cgroup 상한. 단계마다 다시 쓰므로 메모리 부족으로 죽어도 `running`이 죽은 단계를 가리킵니다 |
-| `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
+| `build_stages.json` | `klaw-build` 단계별 실행 시간, 중단·완료 상태, 단계가 끝난 뒤의 메모리(`mem`: 주 프로세스 RSS·최고 RSS, 작업자 최고 RSS, cgroup 현재·최고치)와 cgroup 상한. 단계마다 다시 쓰므로 메모리 부족으로 죽어도 `running`이 죽은 단계를 가리킵니다 |
+| `build_status.json` | `klaw-build` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
 | `source_audit.json` | 전체 빌드에서 발견한 원문 유형별 카탈로그·본문·목록 수, XML 유효성·루트 태그·텍스트 규모·본문 누락 및 규범 분석 범위 |
 | `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |
 | `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl` | 중간 산물: 조문 나무, 문장층 IR 캐시, 검사용 샤드 |
 
-`compiler/`와 함께 돌렸을 때 `ksem/merge_report.py`가 만드는 교차 검증 보고서 `REPORT.md`도 있습니다.
+두 빌드 출력을 대조할 때 `klaw-tools compare-build`가 만드는 교차 비교 보고서도 있습니다.
 
 ## 3. 검토 카드와 스냅샷 차이 보고서 (`klaw-tools render-review`)
 
@@ -83,7 +83,7 @@ JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니�
 ### 검토 카드 만들기
 
 ```bash
-rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REVIEW_CARDS.md
+klaw-tools render-review --build <출력> --out <출력>/REVIEW_CARDS.md
 ```
 
 이 스크립트는 여섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`)에서 발견을 모으고, 하위 코퍼스 폴더의 같은 파일도 세 단계까지 함께 봅니다(`sem`·`ast`·`lean`·`raw`·`shards` 폴더는 제외). 객체가 아닌 줄, 상대측이 빠진 충돌, 변형이 둘 미만인 정의 충돌, 제약이 빈 Farkas 행은 카드로 만들지 않고 경고로 남깁니다. 카드는 다음을 자동으로 붙입니다.
@@ -96,7 +96,7 @@ rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REV
 ### 두 실행 사이의 차이 보기
 
 ```bash
-rust/target/release/klaw-tools render-review --diff <이전_출력> <새_출력> --out diff.md
+klaw-tools render-review --diff <이전_출력> <새_출력> --out diff.md
 ```
 
 코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 같은 항목이 1건에서 2건으로 늘어난 것도 새 항목으로 셉니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
@@ -115,7 +115,7 @@ rust/target/release/klaw-tools render-review --diff <이전_출력> <새_출력>
 ### 검토 결과의 반영
 
 - 검토 두 건 이상이 "예"이고 "아니오"가 없으면 이슈에 `reviewed` 라벨을 붙이고, Lean 코드의 `-- REVIEW: #N` 주석을 지웁니다.
-- "아니오"가 하나라도 있으면 원인을 찾습니다. 문법이나 링커가 틀렸으면 고치고 `tests/test_regressions.py`에 회귀 테스트를 남깁니다. 원문 자체가 여러 뜻으로 읽히면 Discussions로 옮겨 읽기를 늘립니다.
+- "아니오"가 하나라도 있으면 원인을 찾습니다. 문법이나 링커가 틀렸으면 고치고 해당 Rust 크레이트(`crates/ksem-front`, `crates/klaw-resolve` 등)에 회귀 테스트를 남깁니다. 원문 자체가 여러 뜻으로 읽히면 Discussions로 옮겨 읽기를 늘립니다.
 
 ## 정리
 

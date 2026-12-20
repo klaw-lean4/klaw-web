@@ -12,6 +12,7 @@ import {
 } from "../data/snapshot";
 import type {
   ArticleItem,
+  BuildsStatus,
   CaseDetail,
   CaseListResponse,
   FindingDetail,
@@ -164,6 +165,18 @@ export async function getFindingDetail(id: string | number): Promise<FindingDeta
     };
   }
   throw new Error("상세 정보를 찾을 수 없습니다.");
+}
+
+/** 빌드 상세는 운영 프록시가 제공한다. 실패 시 null을 반환해 화면이 명시적으로 표시한다. */
+export async function getBuildsStatus(): Promise<BuildsStatus | null> {
+  // klaw-serve가 아니라 운영 프록시가 직접 응답하므로 backendOnline 게이트를 거치지 않는다.
+  try {
+    const res = await fetch("/v1/ops/builds", { cache: "no-store" });
+    if (!res.ok) return null;
+    return (await res.json()) as BuildsStatus;
+  } catch {
+    return null;
+  }
 }
 
 export async function getPipelineStatus(): Promise<PipelineStatus> {

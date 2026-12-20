@@ -3,6 +3,7 @@ import { Cpu, Database, Layers, ShieldCheck, Workflow } from "lucide-react";
 import { getPipelineStatus } from "../api/client";
 import type { PipelineStatus } from "../types";
 import { HelpHint } from "./HelpHint";
+import { BuildProgressView } from "./BuildProgressView";
 
 type StageId = "xml" | "build" | "planes" | "gpu" | "lean" | "serve";
 
@@ -80,6 +81,7 @@ export function PipelineView() {
 
   return (
     <div className="space-y-5">
+      <BuildProgressView />
       {/* Interactive 2-Plane Pipeline Flow Diagram (Recessed OLED Stage) */}
       <section className="nr-obsidian-stage rounded-[24px] p-5 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">

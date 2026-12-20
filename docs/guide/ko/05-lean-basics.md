@@ -4,19 +4,17 @@ order: 5
 lang: ko
 title: Lean과 증명 검사기
 summary: Lean 4가 무엇인지, 커널이 무엇을 보장하는지, decide와 일반 정리, 금지 토큰과 공리 감사가 왜 필요한지를 Lean을 처음 보는 독자 기준으로 설명합니다.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
   - lean/lakefile.toml
   - lean/lean-toolchain
   - scripts/check.sh
-  - scripts/check_runner.sh
   - scripts/lake_gate.sh
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
-  - docs/reading/lean.md
+  - docs/RIGOR.md
 keywords:
   - Lean 4
   - 커널
@@ -95,7 +93,7 @@ theorem Fine.over (f : Fine) (h : f.ok = false) : f.cap < f.amount := by
 | `A × B` | A와 B의 짝 타입 | `Nat × Bool` |
 | `List α` | α의 목록 | `List Norm` |
 | `Nat → Bool` | 자연수를 받아 참·거짓을 주는 함수 | 상황 `Val` |
-| `==`, `&&`, `||`, `!` | Bool 계산의 같음·그리고·또는·아님 | `a.act == b.act && …` |
+| `==`, `&&`, `\|\|`, `!` | Bool 계산의 같음·그리고·또는·아님 | `a.act == b.act && …` |
 
 ### Bool과 Prop
 
@@ -165,7 +163,7 @@ sorry, admit, native_decide, +native, axiom, implemented_by, @[extern, unsafe,
 debug.skipKernelTC, ofReduceBool, sorryAx, partial def/instance/theorem/abbrev, Lean.trustCompiler
 ```
 
-또 생성기(`ksem/*.py`)가 이런 낱말을 Lean 코드로 내보낼 수 있는지도 검사합니다. 2단계는 `opaque`가 `Core/OpenTexture.lean` 밖에 있으면 실패합니다.
+또 Lean 코드 생성기(`crates/klaw-emit`, `crates/klaw-norm`, `crates/klaw-num`, `crates/klaw-tables`)가 이런 낱말을 Lean 코드로 내보낼 수 있는지도 검사합니다. 2단계는 `opaque`가 `Core/OpenTexture.lean` 밖에 있으면 실패합니다.
 
 ## 7. 공리 감사
 
@@ -187,7 +185,7 @@ axiom audit ok: N declarations
 
 `sorry`를 쓴 증명은 `sorryAx`라는 공리를, `native_decide`를 쓴 증명은 `Lean.ofReduceBool`을 남기므로, 글자 검사를 빠져나가도 여기서 걸립니다.
 
-생성 프로젝트에서는 모듈 수가 매우 많아서, 모듈을 400개씩 **샤드**(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사를 돌립니다. README에 실린 통합 코퍼스 결과의 "공리 감사 345,878개 선언 통과"가 이 감사의 합입니다.
+생성 프로젝트에서는 모듈 수가 매우 많아서, 모듈을 400개씩 **샤드**(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사를 돌립니다. README에 실린 법령·행정규칙 통합 코퍼스 결과(2026-12-09 스냅샷 · 2026-12-12 재분석)의 "공리 감사 350,952개 선언 통과"(자치법규 포함 합계 1,697,751개 선언)가 이 감사의 합입니다.
 
 ## 8. 빌드 도구 lake
 
@@ -199,7 +197,7 @@ cd lean && lake build          # 손으로 쓴 커널·정리·예시 빌드 + �
 
 `lake build`가 성공하고 공리 감사가 `ok`를 내면, `lean/KLawC/` 아래 모든 정리가 커널에서 확인되고 허용된 공리만 쓴다는 뜻입니다.
 
-`scripts/check.sh`는 빌드 로그의 마지막 문구만 보지 않습니다. 공통 게이트 `scripts/lake_gate.sh`가 명령 종료 코드, 빌드 완료, 오류·`sorry`, 공리 감사 결과를 확인합니다. 기본 견본의 생성 프로젝트는 `leanchecker --fresh`로 다시 검사하고, 원본 전체 커널은 CI의 별도 `kernel-replay` 단계에서 재검사합니다. `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 게이트와 검사 실행기의 실패 감지를 시험합니다.
+`scripts/check.sh`는 빌드 로그의 마지막 문구만 보지 않습니다. 공통 게이트 `scripts/lake_gate.sh`가 명령 종료 코드, 빌드 완료, 오류·`sorry`, 공리 감사 결과를 확인합니다. 기본 견본의 생성 프로젝트는 `leanchecker --fresh`로 다시 검사하고, 원본 전체 커널은 CI의 별도 `kernel-replay` 단계에서 재검사합니다. `tests/test_check_gate.sh`는 게이트의 실패 감지를 시험합니다.
 
 ## 9. Lean이 보장하지 않는 것
 

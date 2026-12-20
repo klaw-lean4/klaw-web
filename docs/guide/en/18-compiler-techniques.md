@@ -3,13 +3,12 @@ id: compiler-techniques
 order: 18
 lang: en
 title: Compiler Analysis Techniques
-summary: Plain-language guide to the static analysis algorithms in ksem/analysis.py and docs/RIGOR.md §11—grammar lint, Tarjan SCC, dominators, reaching definitions, live names, Datalog + GraphCheck, Farkas/Bellman-Ford, and their pipeline status.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+summary: Plain-language guide to the static analysis algorithms in crates/klaw-check and docs/RIGOR.md §11—grammar lint, Tarjan SCC, dominators, reaching definitions, live names, Datalog + GraphCheck, Farkas/Bellman-Ford, and their pipeline status.
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-check/src/lib.rs
+  - crates/klaw-check/src/lib.rs
   - docs/RIGOR.md
-  - docs/reading/compilers.md
   - lean/KLawC/Theories/GraphCheck.lean
 keywords:
   - compiler techniques
@@ -33,7 +32,7 @@ klaw treats a corpus of statutes like a **large program** (`docs/RIGOR.md` §§6
 | Delegation ("prescribed by Decree") | External function declaration | Unreceived delegations, dominator chains |
 | Deleted article | Dead definition | Use of dead definition (`deletedArticle`) |
 
-`ksem/analysis.py` implements these standard algorithms, unit-tested in `tests/test_analysis.py`.
+`crates/klaw-check`, `crates/ksem-front`, and `crates/klaw-norm` implement these standard algorithms, unit-tested via `cargo test --locked`.
 
 ## 1. Lexing, Grammar, and Graph Algorithms
 
@@ -53,4 +52,4 @@ klaw treats a corpus of statutes like a **large program** (`docs/RIGOR.md` §§6
 - **Stratified `datalog` + `GraphCheck.lean`**: semi-naive evaluation rejecting unsafe rules and unstratified negation, cross-checked against Lean's `GraphCheck` in `check.sh` 7c (implemented).
 - **Fourier–Motzkin & Bellman–Ford (`fourier_motzkin`, `negative_cycle`, `diff_to_lin`)**: negative-cycle Farkas certificates are applied to deadlines (`Checks/Z*`); multi-variable amount elimination is implemented.
 - **Lexicographic article order (`art_key`, `art_range`)**: expands `"Arts. N to M"` including branch articles (applied).
-- **CYK noun-phrase grammar (`knp.py`)**, **amendment application (`kamend.py`, implemented)**, **IR roundtrip & fidelity (`roundtrip.py`, `fidelity.py`, applied)**.
+- **CYK noun-phrase grammar (`crates/klaw-knp`)**, **amendment application (`crates/klaw-tables/src/kamend.rs`, implemented)**, **IR roundtrip & fidelity (`klaw-tools ir-metrics`, applied)**.

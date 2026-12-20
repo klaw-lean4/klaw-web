@@ -325,3 +325,44 @@ export interface CaseDetail {
   findings: VerifyFinding[];
   statutory_audit?: CaseStatutoryAudit;
 }
+
+export interface BuildStage {
+  name: string;
+  state: "done" | "running" | "waiting" | "failed" | string;
+  seconds: number | null;
+  rc: number | null;
+}
+
+export interface BuildFailure {
+  stage: string;
+  rc: number;
+  detail: string;
+}
+
+export interface BuildJob {
+  name: string;
+  snap: string | null;
+  state: string;
+  started_at: number | null;
+  elapsed_sec: number;
+  eta_sec: number | null;
+  progress_pct: number | null;
+  stages: BuildStage[];
+  failures: BuildFailure[];
+  log_tail: string;
+}
+
+export interface QueueJob {
+  name: string;
+  started_at: number | null;
+  mem_used_gb: number | null;
+  mem_limit_gb: number | null;
+  cores: number | null;
+  eta_sec: number | null;
+}
+
+export interface BuildsStatus {
+  builds: BuildJob[];
+  queue: { available: boolean; running: QueueJob[]; waiting: QueueJob[] };
+  updated_at: number;
+}

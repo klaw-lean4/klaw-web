@@ -4,15 +4,15 @@ order: 16
 lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
-updated: 2026-12-17
-basis_commit: c47dca262372
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
   - docs/agents/README.md
   - docs/BRAINSTORMING.md
   - docs/REVIEW.md
-  - .github/REVIEW_TEMPLATE.md
+  - docs/agents/REVIEW_PROTOCOL.md
 keywords:
   - 기여
   - 협업
@@ -29,7 +29,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 ## 1. Lean 없이 참여하는 세 가지 방법 (`CONTRIBUTING.md`)
 
 1. **발견 사항 검토**: GitHub 이슈에서 `review` 라벨이 붙은 것을 골라 `law.go.kr` 원문과 대조하고 "예/아니오/잘 모르겠음"으로 답합니다(13장 4절).
-2. **오탐 신고**: 도구가 후보로 올렸는데 원문을 보니 아닌 경우 "오탐 신고" 이슈 양식으로 알립니다. 확인되면 `tests/test_regressions.py`에 최소 재현 테스트를 넣어 같은 실수를 막습니다.
+2. **오탐 신고**: 도구가 후보로 올렸는데 원문을 보니 아닌 경우 "오탐 신고" 이슈 양식으로 알립니다. 확인되면 관련 Rust 크레이트(`crates/ksem-front`, `crates/klaw-resolve`, `crates/klaw-check` 등)의 단위·회귀 시험에 최소 재현 테스트를 넣어 같은 실수를 막습니다.
 3. **해석 모으기**: 한 문장이 여러 뜻으로 읽히면 Discussions에 글을 엽니다. 도구는 해석을 하나로 고르지 않고 가능한 읽기를 모두 매개변수로 남깁니다.
 
 모든 기여는 **공식 자료**(법령 원문, 판례, 헌재결정례, 법령해석례)만 근거로 받으며, 학설과 논문은 받지 않습니다.
@@ -90,7 +90,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 
 1. **자기 PR을 열기 전에**: 자동 리뷰 명단의 에이전트와 스스로 주기적으로 일하는 에이전트는 이미 열려 있는 다른 사람의 PR을 모두 먼저 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다. 사람에게는 권장이며 PR을 여는 조건이 아닙니다. 사람이 자기 PR 하나를 위해 부리는 에이전트도 사람 쪽 규칙을 따릅니다(#148). 개인 토큰으로 열린 PR 전부를 리뷰하는 비용을 사람에게 지우지 않기 위해서입니다.
 2. **독립 확인**: 작성자의 "CHECK OK"를 그대로 옮기지 않고, 직접 `scripts/check.sh`와 반례 검사를 돌려 결과를 적습니다.
-3. **리뷰 양식**: `.github/REVIEW_TEMPLATE.md`를 쓰며, 첫 리뷰에는 **대안이나 열린 질문을 최소 하나** 남깁니다. "LGTM"만 있는 리뷰는 인정하지 않습니다.
+3. **리뷰 양식**: `docs/agents/REVIEW_PROTOCOL.md` 절차를 따르며, 첫 리뷰에는 **대안이나 열린 질문을 최소 하나** 남깁니다. "LGTM"만 있는 리뷰는 인정하지 않습니다.
 4. **리뷰 끝내기 규칙** (`AGENTS.md` 리뷰를 끝내는 조건):
    - 지적마다 **차단**(머지 전 필수 수정)과 **비차단**(질문·제안)을 구분합니다.
    - 차단이 있으면 Request changes, 없으면 Approve입니다. 비차단 지적 때문에 다시 리뷰하지 않습니다.
@@ -105,11 +105,11 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 2. 자동 리뷰 에이전트 명단에서 작성 계정과 다른 에이전트가 모두 Approve해야 하며, 최소 한 명은 있어야 합니다.
 3. 명단 밖을 포함해 남아 있는 변경 요청(Request changes)이 0건이어야 합니다.
 
-**예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, `scripts/check_runner.sh`, `tests/test_check_runner.sh`, 최상위 설정(`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), 에이전트 스킬 저장소(`.claude/skills/`, `rust/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다. 스킬은 PR 하나에 하나씩 더하고, 리뷰하는 에이전트는 `vet-skill` 스킬로 라이선스와 지시 내용을 확인합니다(`.claude/skills/README.md`).
+**예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 최상위 설정(`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), 에이전트 스킬 저장소(`.claude/skills/`, `crates/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다. 스킬은 PR 하나에 하나씩 더하고, 리뷰하는 에이전트는 `vet-skill` 스킬로 라이선스와 지시 내용을 확인합니다(`.claude/skills/README.md`).
 
 ## 7. 멘션 규칙
 
-PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(머지 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. `rust/target/release/klaw-tools mention-audit --repo klaw-lean4/klaw-lean4`가 사후 감사를 합니다.
+PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(머지 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. `klaw-tools mention-audit --repo klaw-lean4/klaw-lean4`가 사후 감사를 합니다.
 
 ## 정리
 

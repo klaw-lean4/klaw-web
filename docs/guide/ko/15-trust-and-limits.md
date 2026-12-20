@@ -4,18 +4,16 @@ order: 15
 lang: ko
 title: 신뢰 경계와 한계
 summary: klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능, check.sh와 CI의 커널 재검사 범위를 설명합니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
-  - scripts/check_runner.sh
-  - rust/klaw-audit/src/main.rs
-  - rust/klaw-check/src/lib.rs
+  - crates/klaw-audit/src/main.rs
+  - crates/klaw-check/src/lib.rs
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
 keywords:
   - 신뢰 기반
   - TCB
@@ -35,11 +33,11 @@ keywords:
 |---|---|---|
 | **Lean 커널** | 신뢰 | CI에서 `leanchecker --fresh KLawC`로 모든 `.olean` 선언을 커널에 처음부터 다시 넣어 확인. `native_decide` 금지로 컴파일러를 신뢰 기반에서 제외 |
 | **정리 진술이 법을 옳게 옮겼는가** | **사람 검토** | `docs/REVIEW.md` 절차로 조문마다 원문과 대조해 예/아니오로 검토. 여러 해석은 Discussions |
-| **파이썬 앞단 (XML → IR)** | **가장 큰 약점** | 회귀 테스트(`test_regressions.py`), 두 링커 교차 검증(`compiler/` vs `ksem/`), Text 층 왕복 검사, `fidelity.py`, `roundtrip.py`, `test_audit_counterexamples.py` |
-| **문법이 한국어를 옳게 묘사하는가** | 측정 | 형식화 실패율(`coverage.json`), `granularity.py`, `roundtrip.py` |
+| **앞단 파서·검사기 (XML → IR)** | **가장 큰 약점** | Rust 크레이트 단위·회귀 시험(`cargo test --locked`), 독립 교차 대조(`klaw-tools compare-build`), Text 층 왕복 검사(`klaw-xml`), IR 충실도·왕복 측정(`klaw-tools ir-metrics`), 감사 반례 고정 시험 |
+| **문법이 한국어를 옳게 묘사하는가** | 측정 | 형식화 실패율(`coverage.json`), 세분도·IR 왕복 측정(`klaw-tools ir-metrics`) |
 | **law.go.kr 원문 데이터** | 신뢰 | 원문 sha256 기록, 스냅샷 날짜 |
 
-핵심은 이렇습니다. **Lean 커널은 아주 작아서 믿을 만하지만, 파이썬 앞단은 크고 복잡해서 버그가 있을 수 있습니다.** 그래서 klaw는 앞단의 결과를 그대로 믿지 않고, 왕복 검사·교차 검증·회귀 테스트·사람 검토라는 여러 겹의 방어선을 둡니다.
+핵심은 이렇습니다. **Lean 커널은 아주 작아서 믿을 만하지만, 앞단 파서·검사기는 크고 복잡해서 버그가 있을 수 있습니다.** 그래서 klaw는 앞단의 결과를 그대로 믿지 않고, 왕복 검사·교차 검증·회귀 테스트·사람 검토라는 여러 겹의 방어선을 둡니다.
 
 ## 2. "B 등급 0건"의 진짜 뜻
 
@@ -51,7 +49,7 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 - 조건과 예외를 불투명 원자 없이 판정할 수 있는 후보는 **0건**입니다.
 - 주체가 그 법의 **정의어와 정확히 같은 경우**는 **14.3%**뿐입니다. 정의어를 정의로 펼치지 않으면 "사업자"와 "제2조제3호의 자"가 같은 묶음에 들어가지 못해 비교 자체가 일어나지 않습니다.
 
-즉, B 등급이 0건인 이유의 상당 부분은 **아직 세분도가 거칠어서 판정할 수 없었기 때문**입니다. 명사구 층(`knp.py`) 연결, 정의 스코프·호 라벨 동치(`union-find`), 한정어·구간 비교 등 세분도를 올리는 작업이 진행될수록 더 많은 쌍을 정확히 비교할 수 있게 됩니다.
+즉, B 등급이 0건인 이유의 상당 부분은 **아직 세분도가 거칠어서 판정할 수 없었기 때문**입니다. 명사구 층(`crates/klaw-knp`) 연결, 정의 스코프·호 라벨 동치(`union-find`), 한정어·구간 비교 등 세분도를 올리는 작업이 진행될수록 더 많은 쌍을 정확히 비교할 수 있게 됩니다.
 
 ## 3. 읽기 절단 (`readings_truncated`)
 
@@ -64,17 +62,17 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 
 ## 4. IR 왕복과 충실도
 
-파이썬 앞단이 문장을 옳게 읽었는지는 증명이 아니라 **측정**의 대상입니다.
+앞단이 문장을 옳게 읽었는지는 증명이 아니라 **측정**의 대상입니다.
 
-- **원문 왕복 (`klawc.roundtrip`)**: 파싱한 조·항·호·목을 이어 붙이면 공백을 뺀 원문과 같은지 봅니다. 통합 코퍼스 29,512건에서 99.997%(206,505 / 206,511)가 통과했습니다.
-- **규범 레코드 충실도 (`fidelity.py`)**: IR의 양상 표지, 부정, 주체, 수치가 원문 절에 있는지 봅니다. 법률 79건 조각에서 하한 85.8%였고, 남은 불일치는 대부분 주체의 "및"·"와" 정규화 차이였습니다(`docs/ROADMAP.md`).
-- **IR 왕복 (`roundtrip.py`)**: IR을 정형 문장으로 되돌렸다가 다시 파싱했을 때 같은 IR이 나오는가 봅니다. 열린 이슈 #62에서 82.9%로 보고되었고, 조건 조각("때"), 관계절 주어 분리, 비"하" 동사 미생성 같은 개선 과제가 열려 있습니다.
+- **원문 왕복 (`klaw-xml` `roundtrip`)**: 파싱한 조·항·호·목을 이어 붙이면 공백을 뺀 원문과 같은지 봅니다. 통합 코퍼스 29,512건에서 100.000%(206,511 / 206,511, 2026-12-09 스냅샷 · 2026-12-12 재분석)가 통과했습니다.
+- **규범 레코드 충실도 (`klaw-tools ir-metrics`)**: IR의 양상 표지, 부정, 주체, 수치가 원문 절에 있는지 봅니다. 법률 79건 조각(2026-12-09 초기 측정)에서 하한 85.8%였고, 남은 불일치는 대부분 주체의 "및"·"와" 정규화 차이였습니다(`docs/ROADMAP.md`).
+- **IR 왕복 (`klaw-tools ir-metrics`)**: IR을 정형 문장으로 되돌렸다가 다시 파싱했을 때 같은 IR이 나오는가 봅니다. 열린 이슈 #62(초기 기준선)에서 82.9%로 보고되었고, 조건 조각("때"), 관계절 주어 분리, 비"하" 동사 미생성 같은 개선 과제가 열려 있습니다.
 
 ## 5. 읽지 못한 문장과 덮개의 경계
 
 문장층이 읽지 못한 문장(`unknownPredicate`, `grammar` 등)은 버리지 않고 덮개 정리(`Cover.lean`)에서 `opaque` 단위로 둡니다. 읽지 못한 문장이 끼는 쌍은 `undetermined`입니다.
 
-법률 4,506건에서는 문장 단위 1,167,585개 가운데 1,148,863개(98.4%)를 읽었고, 18,722개(1.6%)를 읽지 못했습니다. 통합 코퍼스 29,512건에서는 96.63%(2,595,472 / 2,686,015)를 읽었습니다. 따라서 "충돌이 없다"는 말은 **읽은 부분에 대해서만** 성립합니다.
+법률 4,506건(2026-12-09 초기 기준선)에서는 문장 단위 1,167,585개 가운데 1,148,863개(98.4%)를 읽었고, 18,722개(1.6%)를 읽지 못했습니다. 통합 코퍼스 29,512건(2026-12-09 스냅샷 · 2026-12-12 재분석)에서는 96.78%(2,595,333 / 2,681,591)를 읽었고 3.22%(86,258개)가 미파싱으로 남았습니다. 따라서 "충돌이 없다"는 말은 **읽은 부분에 대해서만** 성립합니다.
 
 ## 6. 조문만으로 결론 나지 않는 영역
 
@@ -94,9 +92,9 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 항목 | 상태 | 설명 |
 |---|---|---|
 | `Theories/DutyClash.lean` | 정리만 있음 (구현) | 두 의무의 동시 이행 불가 정리는 증명되어 있으나, 문장에서 배타 행위를 뽑아 연결하는 추출기는 없음 |
-| `ksem/kamend.py` | 자체 시험만 (구현) | 개정문을 이전 본문에 적용해 통합본과 대조하는 코드는 있으나, 법령 수집 데이터와 아직 연결 전 |
+| `crates/klaw-tables/src/kamend.rs` | 자체 시험만 (구현) | 개정문을 이전 본문에 적용해 통합본과 대조하는 코드는 있으나, 법령 수집 데이터와 아직 연결 전 |
 | 판례·해석례 수집 | 대상만 추가 | 수집기 대상은 추가했으나 인증키(OC) 필요 등으로 실제 수집과 벤치마크 연결은 미완료 |
-| 명사구 층 충돌 연결 | 측정에만 사용 | `knp.py`는 현재 `granularity.py --np` 측정에 쓰며, 문장 파싱률 안정 뒤 충돌 판정에 연결 예정 |
+| 명사구 층 충돌 연결 | 측정에만 사용 | `crates/klaw-knp`는 현재 세분도(`--np`) 측정에 쓰며, 문장 파싱률 안정 뒤 충돌 판정에 연결 예정 |
 | 수치 한정어 쌍 | 조건 대기 | `Restrict.window_unavoidable` 정리는 있으나 시간·금액이 규범 IR 칸으로 올라가야 해당 쌍이 생김 |
 | `analysis.datalog` | 작은 그래프 대조 | `check.sh` 7c에서 `GraphCheck.lean`과 대조하지만 본 파이프라인의 검사 규칙은 아직 파이썬 코드로 작성 |
 
@@ -109,19 +107,19 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 1 | Lean 소스와 생성기의 금지 토큰 검사 (`sorry`, `admit`, `native_decide`, `axiom`, `partial def` 등) |
 | 2 | `opaque`가 `Core/OpenTexture.lean` 밖에는 없는지 검사 |
 | 3 | `KLawC` 아래 모든 모듈이 루트에서 import되는지 검사 |
-| 4 | 파이썬 시험 12종과 검사 실행기의 실패 누적 변이 시험 |
+| 4 | Rust 워크스페이스 단위·회귀 시험(`cargo test --locked`)과 검사 실행기의 실패 누적 변이 시험 |
 | 5 | `lake_gate.sh`로 `lean/` 빌드의 종료 코드·완료·오류·`sorry`·공리 감사 확인, 원본 커널의 모든 모듈을 `leanchecker`로 재검사(`--fresh` 없이) |
 | 6, 6b, 6c | 세 견본(`sample`, `sample_tax`, `sample_checks`)의 생성·빌드·샤드별 감사, 기본 견본의 복사된 커널·생성 코드 `leanchecker` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
 | 6d | 커널·생성 프로젝트 사본에 결함을 넣어 빌드 게이트가 거부하는지 변이 시험(커널 검사를 건너뛰고 넣은 거짓 정리는 재검사가 거부하는지 포함) |
 | 7 | `pilot/` 시범판 빌드 |
-| 7b, 7c | 파이썬 Farkas 인증서와 Datalog 결과를 Lean 커널이 다시 확인 |
+| 7b, 7c | 앞단 Farkas 인증서와 Datalog 결과를 Lean 커널이 다시 확인 |
 | 8 | `-- REVIEW` 태그마다 `#이슈번호`가 있는지 검사 |
 | 9 | Lean 경고 수집 (`lean/.lake/warnings.txt`) |
 
-여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh`의 재검사는 `--fresh` 없이 우리 모듈만 커널에 다시 넣습니다. `AuditCmd.lean`이 `import Lean`을 하므로 `--fresh`는 Lean 라이브러리 전체를 처음부터 다시 넣어 약 100초가 걸리기 때문입니다. 툴체인의 Init·Lean `.olean`까지 다시 넣는 `--fresh` 재검사는 CI가 PR마다 합니다. 서버에서도 하려면 `LAKE_GATE_FRESH=1 bash scripts/check.sh`로 돌립니다. `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 빌드 게이트와 검사 실행기의 실패 감지를 변이 시험으로 확인합니다.
+여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh`의 재검사는 `--fresh` 없이 우리 모듈만 커널에 다시 넣습니다. `AuditCmd.lean`이 `import Lean`을 하므로 `--fresh`는 Lean 라이브러리 전체를 처음부터 다시 넣어 약 100초가 걸리기 때문입니다. 툴체인의 Init·Lean `.olean`까지 다시 넣는 `--fresh` 재검사는 CI가 PR마다 합니다. 서버에서도 하려면 `LAKE_GATE_FRESH=1 bash scripts/check.sh`로 돌립니다. 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)은 커널·감사 반례 시험으로 고정되어 다시 돌아오지 못하게 막으며, `tests/test_check_gate.sh`는 빌드 게이트의 실패 감지를 변이 시험으로 확인합니다.
 
 ## 정리
 
 - klaw의 결과는 **Lean 커널의 증명**과 **앞단의 측정치**를 함께 읽어야 정확합니다.
 - "B 등급 0건"은 세분도 한계 때문일 수 있고, "충돌 없음"은 읽지 못한 문장과 `readings_truncated`를 뺀 범위에서만 성립합니다.
-- 아직 연결되지 않은 정리·모듈(`DutyClash`, `kamend.py` 등)은 문서에 상태를 구분해 적고 있으므로, 있는 기능과 없는 기능을 혼동하지 않을 수 있습니다.
+- 아직 연결되지 않은 정리·모듈(`DutyClash`, `crates/klaw-tables/src/kamend.rs` 등)은 문서에 상태를 구분해 적고 있으므로, 있는 기능과 없는 기능을 혼동하지 않을 수 있습니다.

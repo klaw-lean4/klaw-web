@@ -4,18 +4,18 @@ order: 8
 lang: ko
 title: 문장을 읽는 법
 summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.
-updated: 2026-12-18
-basis_commit: c7389bf8dd31
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/ksem-front/src/lib.rs
-  - rust/ksem-earley/src/lib.rs
-  - rust/klaw-knp/src/lib.rs
-  - rust/ksem-front/src/knorm.rs
-  - rust/ksem-front/norm_rules.json
-  - rust/klaw-tools/src/propose_norm_rules.rs
-  - rust/klaw-norm/src/main.rs
-  - rust/klaw-rec/src/lib.rs
-  - rust/klaw-xml/src/lib.rs
+  - crates/ksem-front/src/lib.rs
+  - crates/ksem-earley/src/lib.rs
+  - crates/klaw-knp/src/lib.rs
+  - crates/ksem-front/src/knorm.rs
+  - crates/ksem-front/norm_rules.json
+  - crates/klaw-tools/src/propose_norm_rules.rs
+  - crates/klaw-norm/src/main.rs
+  - crates/klaw-rec/src/lib.rs
+  - crates/klaw-xml/src/lib.rs
   - tests/sentences.txt
 keywords:
   - 문장층
@@ -30,7 +30,7 @@ keywords:
 
 # 문장을 읽는 법
 
-구조 검사는 조문 번호와 인용만 봤습니다. 규범끼리 충돌하는지, 수치가 맞는지 보려면 **문장의 뜻**을 읽어야 합니다. 이 장은 klaw가 한국어 법령 문장을 어떻게 읽어 규범 IR로 바꾸는지 설명합니다. 이 부분은 `ksem/ksem.py`(문장층)와 `ksem/knp.py`(명사구 층)가 맡습니다.
+구조 검사는 조문 번호와 인용만 봤습니다. 규범끼리 충돌하는지, 수치가 맞는지 보려면 **문장의 뜻**을 읽어야 합니다. 이 장은 klaw가 한국어 법령 문장을 어떻게 읽어 규범 IR로 바꾸는지 설명합니다. 이 부분은 `crates/ksem-front`·`crates/ksem-earley`(문장층)와 `crates/klaw-knp`(명사구 층)가 맡습니다.
 
 먼저 큰 원칙 두 가지를 기억해 두세요.
 
@@ -47,7 +47,7 @@ keywords:
 - 개정 표시 "<개정 2020. 1. 1.>", "[본조신설 2015. 3. 2.]", "[전문개정 …]"
 - 표 안의 HTML 태그, 수식 그림(그림은 `[수식]`이라는 자리표시로 바꿈)
 
-이것들을 정규식으로 지웁니다(`ksem.py`의 `AMEND`, `BRACKET`, `HEAD`, `PARA_NO` 등).
+이것들을 정규식으로 지웁니다(`crates/ksem-front`의 `AMEND`, `BRACKET`, `HEAD`, `PARA_NO` 등).
 
 ### split
 
@@ -71,11 +71,11 @@ keywords:
 | (…을 포함한다) | 괄호 안 포함 기록 (`paren_incl`) |
 | 그 밖의 괄호 | 기록하고 문장에서 지움 |
 
-인용 패턴은 정규 정의 표 하나(`CITE_RX` 등)에 모읍니다. 여러 패턴이 겹치면 **가장 긴 것을 먼저**, 길이가 같으면 **먼저 적힌 규칙을 먼저** 씁니다(최장 일치). `analysis.lexer_overlaps`가 패턴 사이의 겹침을 검사하고, `test_regressions.py`가 인용 렉싱 회귀 사례를 고정합니다.
+인용 패턴은 정규 정의 표 하나(`CITE_RX` 등)에 모읍니다. 여러 패턴이 겹치면 **가장 긴 것을 먼저**, 길이가 같으면 **먼저 적힌 규칙을 먼저** 씁니다(최장 일치). `lexer_overlaps`가 패턴 사이의 겹침을 검사하고, `crates/ksem-front` 단위·회귀 시험이 인용 렉싱 회귀 사례를 고정합니다.
 
 ## 3. 술어 규칙표: 문장 끝이 양상을 정한다
 
-한국어 법령 문장의 양상은 대부분 **문장 끝**에서 정해집니다. klaw는 문장 끝 꼴을 정규식 규칙표 하나 `PRED_RULES`에 모읍니다. `ksem.py` 머리말은 이 표를 "의미 규칙의 전부"라고 부릅니다. 기준 커밋의 규칙표 일부는 다음과 같습니다(위에서부터 먼저 맞춰 봅니다).
+한국어 법령 문장의 양상은 대부분 **문장 끝**에서 정해집니다. klaw는 문장 끝 꼴을 정규식 규칙표 하나 `PRED_RULES`에 모읍니다. `crates/ksem-front`는 이 표를 문장 양상 규칙의 정본으로 씁니다. 기준 커밋의 규칙표 일부는 다음과 같습니다(위에서부터 먼저 맞춰 봅니다).
 
 | 규칙 | 문장 끝 | 양상 |
 |---|---|---|
@@ -108,7 +108,7 @@ keywords:
 
 ### 읽지 못한 문장에만 쓰는 표기 규칙 표
 
-`ksem/norm_rules.json`은 문법이 읽지 못한 문장을 **한 번 더** 읽을 때만 쓰는 데이터 표입니다(`ksem/knorm.py`, #273). 이미 읽히는 문장에는 닿지 않으므로 그 문장의 IR은 바뀌지 않습니다.
+`crates/ksem-front/norm_rules.json`은 문법이 읽지 못한 문장을 **한 번 더** 읽을 때만 쓰는 데이터 표입니다(`crates/ksem-front/src/knorm.rs`, #273). 이미 읽히는 문장에는 닿지 않으므로 그 문장의 IR은 바뀌지 않습니다.
 
 | 칸 | 하는 일 | 예 |
 |---|---|---|
@@ -119,7 +119,7 @@ keywords:
 
 `…외에` 띄어쓰기 규칙은 표에 있는 어간마다 `외에`·`이외에`에 `는`·`도`·`만`·`까지`·`라도`·`조차` 같은 조사 꼬리가 붙은 형태와 관형격 `외의`·`이외의`까지 모두 적용합니다. 표에 없는 어간의 `외에`는 건드리지 않습니다. 빈 `find`, `find`와 `to` 가 같은 규칙, 앞뒤 공백이 있는 규칙과 공백·쉼표가 든 명사는 로드할 때 버립니다.
 
-갱신안은 `klaw-tools propose-norm-rules`가 모으고(`propose`) 거릅니다(`gate`). `propose`는 읽히는 문장의 어절 빈도표만으로 안을 내고, LLM을 부르는 옵션(`--model`·`--jobs` 등)은 받지 않습니다. 사람이 쓴 안은 `--proposals`로 같은 게이트에 넣습니다. 게이트는 안마다 받음·까닭·이득을 `verdict.jsonl`에 남기고, `--accept`를 주면 받은 안을 `ksem/norm_rules.json`에 더합니다. 빌드는 통과한 표만 읽습니다.
+갱신안은 `klaw-tools propose-norm-rules`가 모으고(`propose`) 거릅니다(`gate`). `propose`는 읽히는 문장의 어절 빈도표만으로 안을 내고, LLM을 부르는 옵션(`--model`·`--jobs` 등)은 받지 않습니다. 사람이 쓴 안은 `--proposals`로 같은 게이트에 넣습니다. 게이트는 안마다 받음·까닭·이득을 `verdict.jsonl`에 남기고, `--accept`를 주면 받은 안을 `crates/ksem-front/norm_rules.json`에 더합니다. 빌드는 통과한 표만 읽습니다.
 
 띄어쓰기 규칙은 어느 조항을 따르는지 코드(`knorm.basis`)가 정해 `basis` 칸에 적습니다. 설명할 조항이 없거나 조항에 어긋나면 받지 않습니다. 근거는 [「한글 맞춤법」](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001)(문화체육관광부 고시, 국립국어원)과 법제처 [「알기 쉬운 법령 정비기준」](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd)입니다.
 
@@ -157,7 +157,7 @@ keywords:
 
 ## 5. 문맥 자유 문법
 
-**문법**은 "어떤 품사 열이 올바른 문장인가"를 정하는 규칙 모음입니다. klaw는 **문맥 자유 문법**(CFG)을 씁니다. 규칙 하나는 "왼쪽 기호는 오른쪽 기호 열로 바꿔 쓸 수 있다"는 뜻입니다. `ksem.py`의 `GRAMMAR`에서 핵심 규칙을 줄여 옮기면 다음과 같습니다.
+**문법**은 "어떤 품사 열이 올바른 문장인가"를 정하는 규칙 모음입니다. klaw는 **문맥 자유 문법**(CFG)을 씁니다. 규칙 하나는 "왼쪽 기호는 오른쪽 기호 열로 바꿔 쓸 수 있다"는 뜻입니다. `crates/ksem-front`의 `GRAMMAR`에서 핵심 규칙을 줄여 옮기면 다음과 같습니다.
 
 ```text
 S      → Elems                          문장 = 요소들
@@ -179,7 +179,7 @@ Exc    → Args EXCW                      예외
 
 호(열거 항목)는 따로 `ITEM → NP_B | Cond | Elems`로 읽습니다.
 
-문법이 만족해야 할 기본 성질은 매번 기계로 검사합니다(`analysis.grammar_lint`, `tests/test_analysis.py`). 어떤 단말 열도 만들지 못하는 비단말, 시작 기호에서 닿지 않는 비단말, 정의되지 않은 기호가 없어야 합니다.
+문법이 만족해야 할 기본 성질은 매번 기계로 검사합니다(`grammar_lint`, `cargo test --locked`). 어떤 단말 열도 만들지 못하는 비단말, 시작 기호에서 닿지 않는 비단말, 정의되지 않은 기호가 없어야 합니다.
 
 ## 6. Earley 파서와 공유 숲 (SPPF)
 
@@ -207,7 +207,7 @@ S-속성 정의의 장점은 계산 순서가 단순하다는 것입니다. 자�
 
 숲의 한 노드에 파스가 여럿 있으면, 각 파스가 서로 다른 IR을 낼 수 있습니다. klaw는 노드의 뜻을 **IR의 집합**으로 계산합니다. 같은 노드의 여러 파스가 낸 IR의 합집합입니다.
 
-그런데 집합이 너무 커질 수 있으므로 **비용**을 매깁니다. 비용이 낮은 해를 우선하고, 노드마다 (비용, 의미값) 쌍을 최대 **K = 12**개까지만 유지합니다(`ksem.py`의 `K`, 지연 K-best). 최종적으로 비용이 최소인 해 가운데 **IR이 서로 다른 것**만 **읽기**(reading)로 셉니다. 뜻이 같은 파스는 하나로 합칩니다.
+그런데 집합이 너무 커질 수 있으므로 **비용**을 매깁니다. 비용이 낮은 해를 우선하고, 노드마다 (비용, 의미값) 쌍을 최대 **K = 12**개까지만 유지합니다(`crates/ksem-earley`의 `K`, 지연 K-best). 최종적으로 비용이 최소인 해 가운데 **IR이 서로 다른 것**만 **읽기**(reading)로 셉니다. 뜻이 같은 파스는 하나로 합칩니다.
 
 같은 비용의 서로 다른 값이 K개를 넘어 일부를 버려야 하면 `readings_truncated` 표지를 남깁니다. 이 표지가 붙은 단위에서는 "모든 읽기"가 실제로는 "남겨 둔 읽기 전부"라는 뜻이 됩니다. `docs/ROADMAP.md`에 따르면 법률 79건 조각에서 9,686개 단위에 이 표지가 찍혔고, 열린 아이디어 #48이 해석 절단률(69.5%)을 줄이는 방법을 다룹니다.
 
@@ -240,18 +240,16 @@ S-속성 정의의 장점은 계산 순서가 단순하다는 것입니다. 자�
 | `itemGrammar` | 호(열거 항목)를 문법으로 읽지 못함 |
 | `semantics` | 파스는 있으나 의미 평가가 실패 |
 
-`coverage.json`에는 단위·위계·문형별 커버리지, 실패 이유별 개수, 다음 문법 작업 후보가 남습니다. README의 "문장·항목 IR 96.63%"(통합 코퍼스), "문장 IR 98.4%"(법률 등)가 이 비율입니다.
+`coverage.json`에는 단위·위계·문형별 커버리지, 실패 이유별 개수, 다음 문법 작업 후보가 남습니다. README의 "문장·항목 IR 96.78%(2,595,333 / 2,681,591, 통합 코퍼스 2026-12-09 스냅샷 · 2026-12-12 재분석)", "문장 IR 98.4%"(법률 등 2026-12-09 초기 기준선)가 이 비율입니다.
 
-## 9. 빠르게 하기: C 가속과 동치 시험
+## 9. 빠르게 하기: Rust 네이티브 파서와 결정성 검증
 
-Earley 파싱과 의미 평가는 말뭉치 전체에서 수백만 번 돕니다. klaw는 같은 알고리즘을 C로 옮긴 확장 `ksem/_ksem_fast.c`로 가속합니다. 두 가지가 보장되어야 합니다.
+Earley 파싱과 의미 평가는 말뭉치 전체에서 수백만 번 돕니다. klaw는 문장층 전체를 네이티브 Rust 크레이트(`crates/ksem-front`, `crates/ksem-earley`)로 구현해 외부 런타임 의존 없이 고속으로 실행하며 두 가지를 보장합니다.
 
-- **동치.** C 경로와 순수 파이썬 경로가 같은 입력에 같은 결과를 내야 합니다. `tests/test_perf_equiv.py`가 이것을 시험합니다.
-- **폴백.** C 컴파일러가 없는 환경에서는 자동으로 파이썬 경로를 씁니다.
+- **결정성과 동치.** 같은 문장과 규칙 표에 대해 스레드 수나 플랫폼과 무관하게 언제나 동일한 SPPF·IR 집합을 내며, `cargo test --locked`와 `tests/sentences.txt` 회귀 시험이 이를 고정합니다.
+- **캐시 무결성.** 문장층 캐시의 키에는 원문 sha256과 문법·파서 버전 해시가 함께 들어갑니다. 문법이나 평가기가 바뀌면 문장을 자동으로 다시 분석합니다.
 
-문장층 캐시의 키에는 `ksem.py`와 `_ksem_fast.c`의 해시가 함께 들어갑니다. 둘 중 하나가 바뀌면 문장을 다시 분석합니다.
-
-## 10. 명사구 층 (`ksem/knp.py`)
+## 10. 명사구 층 (`crates/klaw-knp`)
 
 문장층이 내놓은 주체·대상은 "시장·군수·구청장", "제1항에 따른 신고를 받은 자"처럼 긴 명사구 문자열입니다. 이것을 그대로 비교하면 같은 대상을 다르게 쓴 경우를 알아보지 못합니다. 명사구 층은 이 문자열을 다시 분석합니다.
 
@@ -272,7 +270,7 @@ ARG  → NP CASE | ADV | ARGS CV
 
 ## 11. 문장을 넘어서는 처리
 
-문맥 자유 문법은 한 문장 안만 봅니다. 앞 문장을 가리키는 말은 문법 밖의 별도 처리(`ksemcheck.py`)가 맡고, IR에 그 사실을 표시합니다.
+문맥 자유 문법은 한 문장 안만 봅니다. 앞 문장을 가리키는 말은 문법 밖의 별도 처리(`crates/klaw-norm`, `crates/klaw-sem`)가 맡고, IR에 그 사실을 표시합니다.
 
 ### 조응어 (`resolve_anaphora`)
 
@@ -309,9 +307,9 @@ Catala(법을 위한 프로그래밍 언어, `docs/RIGOR.md`의 참고 자료)�
 | 도구 | 재는 것 |
 |---|---|
 | `coverage.json` | 문장 단위 가운데 IR이 된 비율, 실패 이유 |
-| `ksem/granularity.py` | 규범마다 주체·행위·대상·조건·기간·금액 칸이 구조로 잡혔는지 (세분도) |
-| `ksem/fidelity.py` | 규범 레코드가 원문 절과 맞는지: 양상 표지, 부정, 주체, 수치가 원문에 있는지 |
-| `ksem/roundtrip.py` | IR → 정형 문장 → 다시 파싱 했을 때 같은 IR이 읽기 가운데 하나로 나오는지 (파서 ∘ 생성기 = 항등) |
+| `klaw-tools ir-metrics` (세분도) | 규범마다 주체·행위·대상·조건·기간·금액 칸이 구조로 잡혔는지 (세분도) |
+| `klaw-tools ir-metrics` (충실도) | 규범 레코드가 원문 절과 맞는지: 양상 표지, 부정, 주체, 수치가 원문에 있는지 |
+| `klaw-tools ir-metrics` (IR 왕복) | IR → 정형 문장 → 다시 파싱 했을 때 같은 IR이 읽기 가운데 하나로 나오는지 (파서 ∘ 생성기 = 항등) |
 | `tests/sentences.txt` | 문법 규칙마다 붙인 예문 |
 
 `docs/RIGOR.md` 12절의 세분도 기준선(법률·시행령·시행규칙 4,506건, 규범 304,251개)은 다음과 같습니다.

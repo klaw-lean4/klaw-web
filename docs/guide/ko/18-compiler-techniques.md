@@ -3,13 +3,12 @@ id: compiler-techniques
 order: 18
 lang: ko
 title: 컴파일러 분석 기법 해설
-summary: docs/RIGOR.md 11절과 ksem/analysis.py에 들어 있는 컴파일러·정적 분석 기법들을 비전공자도 이해할 수 있는 비유와 법령 사례로 풀어 설명하고, 각 기법의 적용 상태를 정리합니다.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+summary: docs/RIGOR.md 11절과 crates/klaw-check 등에 들어 있는 컴파일러·정적 분석 기법들을 비전공자도 이해할 수 있는 비유와 법령 사례로 풀어 설명하고, 각 기법의 적용 상태를 정리합니다.
+updated: 2026-12-19
+basis_commit: d2866da6823b
 sources:
-  - rust/klaw-check/src/lib.rs
+  - crates/klaw-check/src/lib.rs
   - docs/RIGOR.md
-  - docs/reading/compilers.md
   - lean/KLawC/Theories/GraphCheck.lean
 keywords:
   - 컴파일러 기법
@@ -33,7 +32,7 @@ klaw는 법령 묶음을 **하나의 큰 프로그램**처럼 다룹니다(`docs
 | 위임 ("대통령령으로 정한다") | 외부 함수 선언 | 위임 미이행 후보, 위임 사슬 |
 | 삭제된 조문 | 죽은 정의 | 삭제 조문 인용 |
 
-`ksem/analysis.py`에는 이 분석을 위한 표준 컴파일러 알고리즘들이 구현되어 있고, `tests/test_analysis.py`가 작은 입력으로 각각을 시험합니다. 이 장은 `docs/RIGOR.md` 11절의 기법들을 어려운 이름 뒤에 숨기지 않고 하나씩 풀어 설명합니다.
+`crates/klaw-check`, `crates/ksem-front`, `crates/klaw-norm` 등에는 이 분석을 위한 표준 컴파일러 알고리즘들이 구현되어 있고, 크레이트별 단위 시험(`cargo test --locked`)이 작은 입력으로 각각을 검증합니다. 이 장은 `docs/RIGOR.md` 11절의 기법들을 어려운 이름 뒤에 숨기지 않고 하나씩 풀어 설명합니다.
 
 ## 1. 어휘와 문법 검사 기법
 
@@ -51,7 +50,7 @@ klaw는 법령 묶음을 **하나의 큰 프로그램**처럼 다룹니다(`docs
 - **도달 불가 (`unreachable`)**: 시작 기호 `S`에서 절대로 닿지 않는 기호가 있는가
 - **미정의 (`undefined`)**: 규칙의 오른쪽에 적혀 있는데 정의도 단말도 아닌 기호가 있는가
 
-`test_analysis.py`는 실제 `ksem.GRAMMAR`에 생산 불가·도달 불가·미정의 기호가 없음을 `scripts/check.sh`를 돌릴 때마다 확인합니다. (상태: 적용)
+문법 린트 시험은 실제 `ksem-front` 문법에 생산 불가·도달 불가·미정의 기호가 없음을 `scripts/check.sh`를 돌릴 때마다 확인합니다. (상태: 적용)
 
 ### Earley와 SPPF
 
@@ -71,7 +70,7 @@ klaw는 법령 묶음을 **하나의 큰 프로그램**처럼 다룹니다(`docs
 
 시작점(법률)에서 어떤 하위 규범으로 가는 **모든 경로가 반드시 지나가는** 상위 조문을 그 노드의 지배자라고 합니다. 예를 들어 법률 → 시행령 둘 → 시행규칙처럼 위임이 뻗어 나갈 때 위임 사슬의 뿌리를 추적합니다. 법률유보 후보에 `chain`과 `rooted`를 남기며, 등급은 M 그대로입니다. (상태: 적용)
 
-### 기억 집합 (`remembered_set`, `klawc.py --incremental`)
+### 기억 집합 (`remembered_set`, `klaw-build --incremental`)
 
 "A가 바뀌면 A를 인용하는 B도 다시 검사해야 한다"를 역참조 색인으로 관리합니다. 바뀐 법령과 그에 기대는 법령만 추려 다시 봅니다. (상태: 적용)
 
@@ -122,14 +121,14 @@ klaw는 법령 묶음을 **하나의 큰 프로그램**처럼 다룹니다(`docs
 ## 6. 법령 특화 기법
 
 - **사전식 순서 (`art_key`, `art_range`)**: "제3조의2" 같은 가지번호 조문을 `(3, 2)`로 보아 순서를 매기고, "제1조부터 제3조까지" 범위에 가지번호 조문을 빠짐없이 펼칩니다. (상태: 적용)
-- **CYK 명사구 문법 (`ksem/knp.py`)**: 8장 10절. Kiwi 0.25.1 형태소 + 이진화 CFG로 모든 파스를 보존합니다. (상태: 적용, 측정 중)
-- **개정문 적용 (`ksem/kamend.py`)**: 개정 지시문을 이전 본문에 적용해 통합본과 대조합니다. (상태: 구현, 수집 데이터 연결 전)
-- **IR 왕복·충실도 (`ksem/roundtrip.py`, `fidelity.py`)**: 번역 필요조건과 표면 일치를 측정합니다. (상태: 적용)
+- **CYK 명사구 문법 (`crates/klaw-knp`)**: 8장 10절. Kiwi 0.25.x 형태소 + 이진화 CFG로 모든 파스를 보존합니다. (상태: 적용, 측정 중)
+- **개정문 적용 (`crates/klaw-tables/src/kamend.rs`)**: 개정 지시문을 이전 본문에 적용해 통합본과 대조합니다. (상태: 구현, 수집 데이터 연결 전)
+- **IR 왕복·충실도 (`klaw-tools ir-metrics`)**: 번역 필요조건과 표면 일치를 측정합니다. (상태: 적용)
 
 ## 정리
 
 `docs/RIGOR.md` 11절의 상태 구분은 세 가지입니다.
 
 - **적용**: 실제 파이프라인이 실행 중 사용함 (렉서, 문법 린트, Earley+SPPF, Tarjan SCC, 도달 정의, 활성 변수, MFP, 지배자 트리, 기억 집합, 차이 제약 Farkas, 사전식 조문 범위, CYK 명사구, 샤드·공리 감사 등)
-- **구현**: 코드와 `tests/test_analysis.py` 시험은 있으나 아직 본 파이프라인에 연결되지 않음 (위상 정렬, 상수 전파 격자, 값 번호 매기기, Datalog 검사 규칙, 다변수 금액 Farkas, `DutyClash`, `kamend.py` 등)
+- **구현**: 코드와 단위 시험(`cargo test --locked`)은 있으나 아직 본 파이프라인에 연결되지 않음 (위상 정렬, 상수 전파 격자, 값 번호 매기기, Datalog 검사 규칙, 다변수 금액 Farkas, `DutyClash`, `crates/klaw-tables/src/kamend.rs` 등)
 - **계획**: 설계·노트에만 있음 (Lean `module` / `@[expose]` 기반 하류 재빌드 축소 등)
