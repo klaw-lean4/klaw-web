@@ -754,6 +754,29 @@ def parse_lua_sym_intervals(lua: str, errors: list[str]) -> list[tuple[int, int]
             "delegating strictly to `is_cjk_font`/`is_zero_width` exclusion plus `SYM_SINGLE`/`SYM_RANGES`"
         )
 
+    # `is_sym` call sites must stay the pinned unmodified routing predicates:
+    # adding `or cp == ...` or extra calls would route symbols in Lua that
+    # header.tex does not route (INV-03/INV-10). Definition + 3 `elseif` + 2 `if` = 6.
+    sym_occurrences = list(re.finditer(r"(?<![A-Za-z0-9_])is_sym(?![A-Za-z0-9_])", code))
+    if len(sym_occurrences) != 6:
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `is_sym` must occur exactly 6 times in code "
+            f"(definition + 5 pinned call sites; found {len(sym_occurrences)})"
+        )
+    for m in sym_occurrences:
+        before = code[: m.start()]
+        after = code[m.end() :]
+        if re.search(r"local\s+function\s+$", before):
+            continue
+        if re.search(r"(?:^|[^\w])(?:else)?if\s+$", before) and re.match(
+            r"\s*\(\s*cp\s*\)\s*then\b", after
+        ):
+            continue
+        errors.append(
+            "docs/guide/tools/codeblock.lua: `is_sym(cp)` call sites must stay the pinned "
+            "`if/elseif is_sym(cp) then` predicates (no extra condition, alias, or extra call)"
+        )
+
     # The exclusion helpers are declarative range disjunctions and must stay
     # disjoint from the symbol set: an overlapping helper range would make
     # Lua exclude a code point that header.tex routes to the symbol font.
@@ -851,6 +874,25 @@ def parse_tex_sym_intervals(header: str, errors: list[str]) -> list[tuple[int, i
             f"docs/guide/tools/header.tex: {symclass_mentions} \\guidesymclass mentions but only "
             f"{parsed + 6} are accounted for by the pinned declaration/loops/interchartoks"
         )
+    # `\csname` can assemble the routing control sequences without literal
+    # backslash-prefixed tokens (`\csname XeTeXcharclass\endcsname"2603=...`).
+    # Only the single pinned macro-guard use in header.tex may remain.
+    if (
+        code.count("\\csname") != 1
+        or code.count("\\endcsname") != 1
+        or "\\csname\\@gmacro\\endcsname" not in code
+    ):
+        errors.append(
+            "docs/guide/tools/header.tex: `\\csname` is only allowed as the pinned "
+            "`\\csname\\@gmacro\\endcsname` guard; any other use can assemble routing tokens"
+        )
+    for tok_name in ("XeTeXcharclass", "guidesymclass"):
+        bare_mentions = len(re.findall(rf"(?<!\\){tok_name}", code))
+        if bare_mentions:
+            errors.append(
+                f"docs/guide/tools/header.tex: {bare_mentions} `{tok_name}` mention(s) without a "
+                "leading backslash are unaccounted routing symbols"
+            )
     if not intervals:
         errors.append("docs/guide/tools/header.tex: found 0 `\\guidesymclass` character mappings")
     return normalize_intervals(intervals)
@@ -1030,45 +1072,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         text = re.sub(r"\\\n\s*", " ", text)  # fold shell line continuations
         return text.replace('"', "").replace("'", "")
 
-    def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
-        for m in re.finditer(r"(?:^|[{,\s-])uses\s*:\s*(\S+)", text, flags=re.MULTILINE):
-            ref = m.group(1).rstrip(",}]")
-            if ref.startswith("./"):
-                # Local composite action: allowed only inside .github/actions
-                # and only when its own `uses:` are SHA-pinned recursively.
-                local_rel = ref[2:].rstrip("/")
-                if not local_rel.startswith(".github/actions/") or ".." in local_rel.split("/"):
-                    errors.append(f"{rel}: local action `{ref}` must live under .github/actions/")
-                    continue
-                if local_rel in seen_local:
-                    errors.append(f"{rel}: local action `{ref}` recurses")
-                    continue
-                action_file = next(
-                    (root / local_rel / name for name in ("action.yml", "action.yaml")
-                     if (root / local_rel / name).is_file()),
-                    None,
-                )
-                if action_file is None:
-                    errors.append(f"{rel}: local action `{ref}` has no action.yml/action.yaml")
-                    continue
-                check_uses(
-                    normalize_cmd_text(action_file.read_text(encoding="utf-8")),
-                    f"{local_rel}/{action_file.name}",
-                    seen_local | {local_rel},
-                )
-                continue
-            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
-                errors.append(f"{rel}: action `{ref}` must be pinned to a 40-char commit SHA")
-
-    for path in wf_files:
-        rel = f".github/workflows/{path.name}"
-        raw = path.read_text(encoding="utf-8")
-        text = normalize_cmd_text(raw)
-        if "--skip-self-test" in text:
-            errors.append(f"{rel}: CI must not pass --skip-self-test")
-        if path.name != "guide-pdf.yml" and re.search(r"KLAW_(?:LEAN4|INGEST|PARSER|VERIFY)_REV", text):
-            errors.append(f"{rel}: pinned KLAW_*_REV variables may only be defined/used in guide-pdf.yml")
-        check_uses(text, rel, frozenset())
+    def check_commands(text: str, rel: str) -> None:
         # Obfuscated/indirect command execution defeats any pinning gate.
         for pat, label in (
             (r"(?<![A-Za-z0-9_])eval(?![A-Za-z0-9_])", "eval"),
@@ -1081,6 +1085,10 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"\bnpm\s+(?:install|i|add)\b", "npm install (use npm ci)"),
             (r"\b(?:yarn|pnpm)\s+add\b", "yarn/pnpm add"),
             (r"\bgo\s+install\b", "go install"),
+            (r"@latest\b", "moving `@latest` package tag"),
+            (r"(?<![A-Za-z0-9_])npx\s+(?:--yes|-y)\b", "npx --yes (unpinned remote package)"),
+            (r"(?<![A-Za-z0-9_])uvx(?![A-Za-z0-9_])", "uvx (unpinned tool run)"),
+            (r"(?<![A-Za-z0-9_])uv\s+tool\s+(?:run|install)\b", "uv tool run/install"),
         ):
             if re.search(pat, text):
                 errors.append(f"{rel}: {label} is forbidden in workflows (unpinned code fetch, INV-08)")
@@ -1099,12 +1107,14 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 )
         if re.search(r"--branch(?:=|\s)", text):
             errors.append(f"{rel}: unpinned `--branch` reference forbidden (use pinned 40-hex SHA)")
-        # git fetch/clone/pull/checkout in any form (-C/-c/--git-dir prefixes
+        # git fetch/clone/checkout in any form (-C/-c/--git-dir prefixes
         # included): only the pinned sibling fetch, the local clone of this
-        # repo, and detached checkouts are allowed.
+        # repo, and detached checkouts of pinned targets are allowed. Other
+        # ref-taking porcelain (reset/restore/merge/rebase/cherry-pick/worktree/
+        # stash/clean/apply/branch/tag) is forbidden outright.
         git_re = re.compile(
             r"(?<![A-Za-z0-9_])git\s+((?:-C\s+\S+\s+|-c\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+)*)"
-            r"(clone|fetch|pull|checkout|switch|submodule|remote)\b([^\n;|&]*)"
+            r"(clone|fetch|pull|checkout|switch|submodule|remote|reset|restore|merge|rebase|cherry-pick|worktree|stash|clean|apply|branch|tag)\b([^\n;|&]*)"
         )
         for m in git_re.finditer(text):
             sub, args = m.group(2), m.group(3).strip()
@@ -1118,13 +1128,204 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                         f'(`fetch --depth 1 origin "${{rev}}"`; got `git fetch {args}`)'
                     )
             elif sub == "checkout":
-                if "--detach" not in args:
-                    errors.append(f"{rel}: checkout must use --detach with a pinned SHA (got `git checkout {args}`)")
+                toks = args.split()
+                positional = [t for t in toks if not t.startswith("-")]
+                pinned_target = len(positional) == 1 and (
+                    positional[0] in ("FETCH_HEAD", "${GITHUB_SHA}", "$GITHUB_SHA", "${rev}", "$rev")
+                    or FULL_SHA_RE.fullmatch(positional[0]) is not None
+                )
+                if "--detach" not in toks or not pinned_target:
+                    errors.append(
+                        f"{rel}: checkout must use --detach with a pinned SHA or pinned sibling "
+                        f"revision (got `git checkout {args}`)"
+                    )
             elif sub == "remote":
                 if args != "add origin https://github.com/klaw-lean4/${repo}.git":
                     errors.append(f"{rel}: only the pinned sibling `remote add origin` form is allowed (got `git remote {args}`)")
             else:
                 errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
+
+    def _strip_quotes(v: str) -> str:
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            return v[1:-1]
+        return v
+
+    pinned_checkout_exprs = {
+        "${GITHUB_SHA}",
+        "$GITHUB_SHA",
+        "${{github.sha}}",
+        "${{github.event.pull_request.head.sha}}",
+        "${{github.event.pull_request.base.sha}}",
+    }
+
+    def checkout_ref_is_pinned(value: str) -> bool:
+        v = _strip_quotes(value)
+        if FULL_SHA_RE.fullmatch(v):
+            return True
+        return re.sub(r"\s+", "", v) in pinned_checkout_exprs
+
+    def parse_flow_mapping(body: str) -> dict[str, str]:
+        inner = body.strip()
+        if inner.startswith("{"):
+            inner = inner[1:]
+        if inner.endswith("}"):
+            inner = inner[:-1]
+        parts: list[str] = []
+        cur = ""
+        depth = 0
+        quote = ""
+        for ch in inner:
+            if quote:
+                cur += ch
+                if ch == quote:
+                    quote = ""
+                continue
+            if ch in "\"'":
+                quote = ch
+                cur += ch
+            elif ch in "{[":
+                depth += 1
+                cur += ch
+            elif ch in "}]":
+                depth -= 1
+                cur += ch
+            elif ch == "," and depth == 0:
+                parts.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        if cur.strip():
+            parts.append(cur)
+        out: dict[str, str] = {}
+        for part in parts:
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            out[_strip_quotes(k.strip())] = v.strip()
+        return out
+
+    def workflow_step_inputs(raw_text: str) -> list[tuple[str, dict[str, str]]]:
+        """Return (action_ref, with_inputs) for every `uses:` step that has a `with:` mapping."""
+        lines = _strip_yaml_comments(raw_text).splitlines()
+        steps: list[tuple[str, dict[str, str]]] = []
+        n = len(lines)
+        i = 0
+        while i < n:
+            line = lines[i]
+            m = re.match(r"^(\s*)(-\s+)?['\"]?uses['\"]?\s*:\s*['\"]?([^\s'\"]+)", line)
+            if not m:
+                i += 1
+                continue
+            indent = len(m.group(1))
+            uses_indent = indent + (len(m.group(2)) if m.group(2) else 0)
+            uses_ref = m.group(3)
+            block: list[str] = []
+            j = i + 1
+            while j < n:
+                nxt = lines[j]
+                if nxt.strip():
+                    ni = len(nxt) - len(nxt.lstrip())
+                    if ni < uses_indent or (ni == uses_indent and nxt.lstrip().startswith("- ")):
+                        break
+                block.append(nxt)
+                j += 1
+            inputs: dict[str, str] = {}
+            k = 0
+            while k < len(block):
+                wm = re.match(r"^(\s*)(-\s+)?['\"]?with['\"]?\s*:\s*(.*)$", block[k])
+                if not wm:
+                    k += 1
+                    continue
+                wind = len(wm.group(1))
+                rest = (wm.group(3) or "").strip()
+                if rest.startswith("{"):
+                    flow = rest
+                    kk = k + 1
+                    while "}" not in flow and kk < len(block):
+                        flow += " " + block[kk].strip()
+                        kk += 1
+                    inputs.update(parse_flow_mapping(flow))
+                    k = kk
+                    continue
+                kk = k + 1
+                while kk < len(block):
+                    bl = block[kk]
+                    if bl.strip() and (len(bl) - len(bl.lstrip())) <= wind:
+                        break
+                    if bl.strip():
+                        im = re.match(r"^\s*['\"]?([A-Za-z0-9_-]+)['\"]?\s*:\s*(.*)$", bl)
+                        if im:
+                            inputs[im.group(1)] = im.group(2).strip()
+                    kk += 1
+                k = kk
+            if inputs:
+                steps.append((uses_ref, inputs))
+            i = j
+        return steps
+
+    def check_step_inputs(raw: str, rel: str) -> None:
+        for uses_ref, inputs in workflow_step_inputs(raw):
+            if "ref" in inputs and not checkout_ref_is_pinned(inputs["ref"]):
+                errors.append(
+                    f"{rel}: `uses: {uses_ref}` with.ref `{_strip_quotes(inputs['ref'])}` must pin "
+                    "a 40-char commit SHA (or a fixed github.sha / GITHUB_SHA expression)"
+                )
+            if "repository" in inputs and "ref" not in inputs:
+                errors.append(
+                    f"{rel}: `uses: {uses_ref}` with.repository requires an explicitly pinned with.ref"
+                )
+            if "toolchain" in inputs and "setup-rust-toolchain" in uses_ref:
+                tv = _strip_quotes(inputs["toolchain"])
+                if not re.fullmatch(r"\d+\.\d+\.\d+", tv):
+                    errors.append(
+                        f"{rel}: `uses: {uses_ref}` with.toolchain `{tv}` must pin an exact x.y.z "
+                        "version (moving channel is forbidden)"
+                    )
+
+    def check_uses(text: str, rel: str, seen_local: frozenset[str]) -> None:
+        for m in re.finditer(r"(?:^|[{,\s-])uses\s*:\s*(\S+)", text, flags=re.MULTILINE):
+            ref = m.group(1).rstrip(",}]")
+            if ref.startswith("./"):
+                # Local composite action: allowed only inside .github/actions
+                # and only when its own `uses:` are SHA-pinned recursively and
+                # its `run:` steps obey the same command-level pinning gate.
+                local_rel = ref[2:].rstrip("/")
+                if not local_rel.startswith(".github/actions/") or ".." in local_rel.split("/"):
+                    errors.append(f"{rel}: local action `{ref}` must live under .github/actions/")
+                    continue
+                if local_rel in seen_local:
+                    errors.append(f"{rel}: local action `{ref}` recurses")
+                    continue
+                action_file = next(
+                    (root / local_rel / name for name in ("action.yml", "action.yaml")
+                     if (root / local_rel / name).is_file()),
+                    None,
+                )
+                if action_file is None:
+                    errors.append(f"{rel}: local action `{ref}` has no action.yml/action.yaml")
+                    continue
+                action_raw = action_file.read_text(encoding="utf-8")
+                action_norm = normalize_cmd_text(action_raw)
+                action_rel = f"{local_rel}/{action_file.name}"
+                check_uses(action_norm, action_rel, seen_local | {local_rel})
+                check_step_inputs(action_raw, action_rel)
+                check_commands(action_norm, action_rel)
+                continue
+            if not re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", ref):
+                errors.append(f"{rel}: action `{ref}` must be pinned to a 40-char commit SHA")
+
+    for path in wf_files:
+        rel = f".github/workflows/{path.name}"
+        raw = path.read_text(encoding="utf-8")
+        text = normalize_cmd_text(raw)
+        if "--skip-self-test" in text:
+            errors.append(f"{rel}: CI must not pass --skip-self-test")
+        if path.name != "guide-pdf.yml" and re.search(r"KLAW_(?:LEAN4|INGEST|PARSER|VERIFY)_REV", text):
+            errors.append(f"{rel}: pinned KLAW_*_REV variables may only be defined/used in guide-pdf.yml")
+        check_uses(text, rel, frozenset())
+        check_step_inputs(raw, rel)
+        check_commands(text, rel)
 
 
 def run_pdf_regression_tests(root: pathlib.Path) -> list[str]:
@@ -2023,6 +2224,97 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 encoding="utf-8",
             ),
             "inline `#` comment",
+        )
+        # 16. Round-4 gate bypasses: checkout inputs (repository/ref), moving
+        # git checkout targets, ref-taking git porcelain, composite action run
+        # commands, Lua is_sym call-site conditions, TeX \csname routing, and
+        # moving-version package installs (toolchain/npx/uvx).
+        expect_fail(
+            "neg_wf_checkout_ref_unpinned",
+            wf_append(
+                "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+                "        with:\n"
+                "          fetch-depth: 0\n"
+                "          repository: klaw-lean4/klaw-lean4\n"
+                "          ref: develop\n",
+                fname="ci.yml",
+            ),
+            "with.ref `develop` must pin",
+        )
+        expect_fail(
+            "neg_wf_checkout_repo_no_ref",
+            wf_append(
+                "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
+                "        with:\n"
+                "          repository: klaw-lean4/klaw-lean4\n",
+                fname="ci.yml",
+            ),
+            "with.repository requires an explicitly pinned with.ref",
+        )
+        expect_fail(
+            "neg_wf_checkout_detach_moving",
+            wf_append("      - run: git checkout --detach origin/develop\n", fname="ci.yml"),
+            "checkout must use --detach with a pinned SHA",
+        )
+        expect_fail(
+            "neg_wf_git_reset_hard",
+            wf_append("      - run: git reset --hard origin/develop\n", fname="ci.yml"),
+            "`git reset` is forbidden",
+        )
+
+        def add_composite_unpinned_run(d: pathlib.Path) -> None:
+            act = d / ".github/actions/probe"
+            act.mkdir(parents=True, exist_ok=True)
+            (act / "action.yml").write_text(
+                "name: probe\nruns:\n  using: composite\n  steps:\n"
+                "    - shell: bash\n"
+                "      run: cargo install --git https://github.com/klaw-lean4/klaw-lean4 klaw-tools --locked\n",
+                encoding="utf-8",
+            )
+            pth = d / ".github/workflows/guide-pdf.yml"
+            pth.write_text(
+                pth.read_text(encoding="utf-8") + "      - uses: ./.github/actions/probe\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "neg_wf_composite_unpinned_run",
+            add_composite_unpinned_run,
+            "every `cargo install` must pin --rev",
+        )
+        expect_fail(
+            "neg_lua_callsite_condition",
+            lambda d: (d / "docs/guide/tools/codeblock.lua").write_text(
+                (d / "docs/guide/tools/codeblock.lua")
+                .read_text(encoding="utf-8")
+                .replace("elseif is_sym(cp) then", "elseif is_sym(cp) or cp == 9731 then", 1),
+                encoding="utf-8",
+            ),
+            "`is_sym(cp)` call sites must stay the pinned",
+        )
+        expect_fail(
+            "neg_tex_csname_routing",
+            lambda d: (d / "docs/guide/tools/header.tex").write_text(
+                (d / "docs/guide/tools/header.tex").read_text(encoding="utf-8")
+                + '\n\\csname XeTeXcharclass\\endcsname"2603=\\csname guidesymclass\\endcsname\n',
+                encoding="utf-8",
+            ),
+            "is only allowed as the pinned",
+        )
+        expect_fail(
+            "neg_wf_toolchain_stable",
+            wf_mutate("toolchain: 1.100.1", "toolchain: stable"),
+            "must pin an exact x.y.z version",
+        )
+        expect_fail(
+            "neg_wf_npx_latest",
+            wf_append("      - run: npx --yes some-pkg@latest\n", fname="ci.yml"),
+            "moving `@latest` package tag",
+        )
+        expect_fail(
+            "neg_wf_uvx",
+            wf_append("      - run: uvx some-tool\n", fname="ci.yml"),
+            "uvx (unpinned tool run)",
         )
 
     return failures
