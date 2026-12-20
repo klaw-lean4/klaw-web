@@ -11,11 +11,9 @@ sources:
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
-  - scripts/check_runner.sh
   - crates/klaw-audit/src/main.rs
   - crates/klaw-check/src/lib.rs
   - tests/test_check_gate.sh
-  - tests/test_check_runner.sh
 keywords:
   - TCB
   - limitations

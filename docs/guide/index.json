@@ -279,10 +279,8 @@
         "lean/lakefile.toml",
         "lean/lean-toolchain",
         "scripts/check.sh",
-        "scripts/check_runner.sh",
         "scripts/lake_gate.sh",
-        "tests/test_check_gate.sh",
-        "tests/test_check_runner.sh"
+        "tests/test_check_gate.sh"
       ],
       "summary": {
         "en": "What Lean 4 is, why only its small kernel needs to be trusted, how to read Lean definitions and theorems, decide vs. native_decide, banned tokens, and the #audit_axioms check.",
@@ -822,10 +820,8 @@
         "docs/RIGOR.md",
         "docs/ROADMAP.md",
         "scripts/check.sh",
-        "scripts/check_runner.sh",
         "scripts/lake_gate.sh",
-        "tests/test_check_gate.sh",
-        "tests/test_check_runner.sh"
+        "tests/test_check_gate.sh"
       ],
       "summary": {
         "en": "The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI.",
@@ -875,7 +871,7 @@
         "docs/BRAINSTORMING.md",
         "docs/REVIEW.md",
         "docs/agents/README.md",
-        "docs/agents/review.md"
+        "docs/agents/REVIEW_PROTOCOL.md"
       ],
       "summary": {
         "en": "How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, dev/<category>-<task> branching, PR review rules, and develop auto-merge.",
@@ -1228,7 +1224,7 @@
     "docs/agents/README.md": [
       "contributing-and-workflow"
     ],
-    "docs/agents/review.md": [
+    "docs/agents/REVIEW_PROTOCOL.md": [
       "contributing-and-workflow"
     ],
     "docs/guide/MAINTAINING.md": [
@@ -1386,10 +1382,6 @@
       "quickstart-and-ops",
       "trust-and-limits"
     ],
-    "scripts/check_runner.sh": [
-      "lean-basics",
-      "trust-and-limits"
-    ],
     "scripts/lake_gate.sh": [
       "lean-basics",
       "trust-and-limits"
@@ -1401,10 +1393,6 @@
       "sentence-layer"
     ],
     "tests/test_check_gate.sh": [
-      "lean-basics",
-      "trust-and-limits"
-    ],
-    "tests/test_check_runner.sh": [
       "lean-basics",
       "trust-and-limits"
     ]

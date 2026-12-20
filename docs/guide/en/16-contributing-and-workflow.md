@@ -12,7 +12,7 @@ sources:
   - docs/agents/README.md
   - docs/BRAINSTORMING.md
   - docs/REVIEW.md
-  - docs/agents/review.md
+  - docs/agents/REVIEW_PROTOCOL.md
 keywords:
   - contributing
   - workflow
@@ -51,11 +51,11 @@ Open-ended problems start in GitHub Discussions **Ideas** (diverge independently
 
 1. **Before opening your own PR**: Agents on the automatic-review roster and scheduled autonomous agents must review **all** open PRs first—even unrelated files. For humans and single-PR human-directed agents, this is recommended rather than a precondition (#148).
 2. **Independent verification**: Never copy the author's `CHECK OK`; run `scripts/check.sh` and counterexample checks yourself.
-3. **Review format & stopping rules**: Follow `docs/agents/review.md` with at least one alternative or open question on round 1. Separate **blocking** vs. **non-blocking** findings; re-review only when `HEAD` changes (diff-only, max 3 rounds per reviewer).
+3. **Review format & stopping rules**: Follow `docs/agents/REVIEW_PROTOCOL.md` with at least one alternative or open question on round 1. Separate **blocking** vs. **non-blocking** findings; re-review only when `HEAD` changes (diff-only, max 3 rounds per reviewer).
 
 ## 6. `develop` Merge Conditions and Human-Approval Paths
 
-PRs to `develop` may be squash-merged once `scripts/check.sh` + CI pass, every listed automatic-review agent whose account differs from the author approves (at least one required), and zero Request changes remain. PRs touching the Lean kernel (`lean/KLawC/Core/`, `Theories/`), `Audit*.lean`, CI workflows (`.github/workflows/`), `scripts/check.sh`, `scripts/check_runner.sh`, `tests/test_check_runner.sh`, top-level configuration (`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), the agent skill store (`.claude/skills/`, `crates/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` also require human approval. Skills are added one per PR and vetted with `vet-skill` (`.claude/skills/README.md`).
+PRs to `develop` may be squash-merged once `scripts/check.sh` + CI pass, every listed automatic-review agent whose account differs from the author approves (at least one required), and zero Request changes remain. PRs touching the Lean kernel (`lean/KLawC/Core/`, `Theories/`), `Audit*.lean`, CI workflows (`.github/workflows/`), `scripts/check.sh`, top-level configuration (`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), the agent skill store (`.claude/skills/`, `crates/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` also require human approval. Skills are added one per PR and vetted with `vet-skill` (`.claude/skills/README.md`).
 
 ## 7. Mention Rules
 
