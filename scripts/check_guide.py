@@ -2089,6 +2089,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             (r"(?<![A-Za-z0-9_.-])yarn\s+plugin\s+import\b", "yarn plugin import (unpinned plugin fetch)"),
             (r"(?<![A-Za-z0-9_.-])(?:pnpm|yarn|npm)\s+self-update\b", "pnpm/yarn/npm self-update (moving self upgrade)"),
             (r"(?<![A-Za-z0-9_])cargo\s+binstall\b", "cargo binstall (unpinned binary install)"),
+            (r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*sort\b[^\n;|&]*--compress-program", "sort --compress-program (arbitrary program execution)"),
         ):
             if re.search(pat, text, flags=re.MULTILINE):
                 errors.append(f"{rel}: {label} is forbidden in workflows (unpinned code fetch, INV-08)")
@@ -2107,7 +2108,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             "--log-opt",
         }
         docker_short_with_arg = set("vewulpmh")
-        for dm in re.finditer(r"(?<![A-Za-z0-9_./\\-])(docker|podman|nerdctl)(?:\.exe)?\b([^\n;|&]*)", text):
+        for dm in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*(docker|podman|nerdctl)(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             cli_name, drest = dm.group(1), dm.group(2)
             dtoks = drest.split()
             di = 0
@@ -2316,7 +2317,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             )
         # `npx` may only invoke the lockfile-pinned `playwright` CLI; any other
         # package (or `--package`) is fetched remotely at run time (INV-08).
-        for m in re.finditer(r"(?<![A-Za-z0-9_])npx\b([^\n;|&]*)", text):
+        for m in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*npx(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             npx_args = m.group(1).split()
             if any(
                 a in ("-p", "--package") or a.startswith("--package=")
@@ -2353,7 +2354,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # `show`/`which`/`toolchain list`/`component list`/`target list`,
         # and version/help flags. Component/target/self/toolchain installs
         # fetch from a moving channel and are forbidden (INV-08).
-        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])rustup(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+        for m in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*rustup(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             toks = m.group(1).split()
             idx = 0
             while idx < len(toks) and toks[idx] in (
@@ -2487,7 +2488,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
                 )
             )
 
-        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])(npm|yarn|pnpm)(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+        for m in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*(npm|yarn|pnpm)(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             manager, rest = m.group(1), m.group(2)
             toks = rest.split()
             # Global options before the subcommand, tokenized so a value
@@ -2581,7 +2582,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # second moving spec cannot hide), or delegation to a manager whose
         # own allowlist above applies. `corepack up` (registry-latest
         # upgrade) and every other subcommand are forbidden (INV-08).
-        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])corepack(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+        for m in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*corepack(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             toks = m.group(1).split()
             idx = 0
             while idx < len(toks) and toks[idx].startswith("-") and toks[idx] != "-":
@@ -2915,7 +2916,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # channel (only an exact `+x.y.z` selector may run), and an install
         # without `--locked` leaves dependency resolution unpinned.
         # --branch/--tag are moving references (INV-08).
-        for m in re.finditer(r"(?<![A-Za-z0-9_./\\@-])cargo(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
+        for m in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*cargo(?:\.exe)?(?![A-Za-z0-9_@])([^\n;|&]*)", text):
             toks = m.group(1).split()
             idx = 0
             if idx < len(toks) and toks[idx].startswith("+"):
@@ -2966,7 +2967,7 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
         # stash/clean/apply/branch/tag/pull/switch/submodule/config) is forbidden.
         git_flag_opts = {"--no-pager", "-P", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--no-optional-locks"}
         allowed_git_c_targets = {"/tmp/guide-workspace", "${dest}"}
-        for gm in re.finditer(r"(?<![A-Za-z0-9_.-])git\b", text):
+        for gm in re.finditer(r"(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_.+-]+/)*git(?![A-Za-z0-9_@])", text):
             rest = text[gm.end():]
             seg = re.split(r"[\n;|&)]", rest, maxsplit=1)[0]
             toks = seg.split()
@@ -3028,12 +3029,22 @@ def check_workflow_pinning(root: pathlib.Path, errors: list[str]) -> None:
             elif sub == "remote":
                 if args != "add origin https://github.com/klaw-lean4/${repo}.git":
                     errors.append(f"{rel}: only the pinned sibling `remote add origin` form is allowed (got `git remote {args}`)")
+            elif sub in ("grep", "log", "show", "diff", "blame") and any(
+                t.startswith(("--open-files-in-pager", "-O"))
+                or t in ("--ext-diff", "--textconv")
+                for t in args.split()
+            ):
+                errors.append(
+                    f"{rel}: `git {sub}` pager/external-diff options are forbidden "
+                    "in workflows (arbitrary program execution, INV-08)"
+                )
             elif sub == "config":
                 errors.append(f"{rel}: `git config` is forbidden in workflows (git config injection, INV-08)")
             elif sub in (
                 "pull", "switch", "submodule", "reset", "restore", "merge", "rebase",
                 "cherry-pick", "worktree", "stash", "clean", "apply", "branch", "tag",
-                "ls-remote", "archive", "daemon",
+                "ls-remote", "archive", "daemon", "send-email", "imap-send",
+                "svn", "p4", "credential",
             ):
                 errors.append(f"{rel}: `git {sub}` is forbidden in workflows (unpinned code fetch, INV-08)")
 
@@ -6286,6 +6297,26 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
             "not in the pinned allowlist",
         )
 
+        # 28. Round-15 B residual: path-qualified allowed tools
+        # (`/usr/bin/docker`, `/usr/bin/npm`, ...) must pass the same detail
+        # gates as bare names, and allowed leads must not execute arbitrary
+        # programs via options (`sort --compress-program`, git pager).
+        for r15b_case, r15b_cmd, r15b_expect in (
+            ("path_docker_run", "/usr/bin/docker run alpine:latest id", "must be pinned by @sha256"),
+            ("path_npm_install", "/usr/bin/pnpm i some-pkg", "pnpm i"),
+            ("path_yarn_set_version", "/usr/bin/yarn set version stable", "yarn set version"),
+            ("path_cargo_run", "/usr/bin/cargo run --bin evil", "cargo run"),
+            ("path_rustup_default", "/usr/bin/rustup default stable", "rustup default"),
+            ("path_npx_pkg", "/usr/bin/npx some-pkg", "npx may only run"),
+            ("sort_compress_program", "sort --compress-program=frobnicate file", "sort --compress-program"),
+            ("git_grep_pager", "git grep --open-files-in-pager=frobnicate pattern", "pager/external-diff"),
+        ):
+            expect_fail(
+                f"neg_wf_r15b_{r15b_case}",
+                wf_append(f"      - run: {r15b_cmd}\n", fname="ci.yml"),
+                r15b_expect,
+            )
+
         def add_symbol_pair(d: pathlib.Path) -> None:
             lua_p = d / "docs/guide/tools/codeblock.lua"
             lua_p.write_text(
@@ -6539,6 +6570,17 @@ def run_markdown_self_tests(real_root: pathlib.Path) -> list[str]:
                 "          echo \"a; b\"\n"
                 "          echo \"a | b\"\n"
                 "          grep -F \"a;b\" docs/guide/README.md\n",
+                fname="ci.yml",
+            ),
+        )
+        positive_control(
+            "pos_r15b_path_qualified_pinned_tools",
+            wf_append(
+                "      - run: |\n"
+                "          /usr/bin/npm ci\n"
+                "          /usr/bin/docker run --rm alpine@sha256:" + "f" * 64 + " echo ok\n"
+                "          sort docs/guide/README.md\n"
+                "          git grep pattern\n",
                 fname="ci.yml",
             ),
         )
