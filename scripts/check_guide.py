@@ -6986,6 +6986,18 @@ def main() -> int:
         self_test_errors = run_markdown_self_tests(root)
         errors.extend(self_test_errors)
 
+    # Supply-chain contract gate (#17: dependabot.yml, Node engine contract, action SHA
+    # pinning). Runs here too because CI's `check` job invokes check_guide.py directly;
+    # fail closed if the sibling module cannot be imported or run.
+    try:
+        scripts_dir = str(pathlib.Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import check_supply_chain  # type: ignore[import-not-found]
+        errors.extend(check_supply_chain.run_all(root))
+    except Exception as exc:  # noqa: BLE001 - fail closed on any loader/checker error
+        errors.append(f"supply-chain check failed to run: {exc}")
+
     if args.test_pdf:
         errors.extend(run_pdf_regression_tests(root))
     if args.check_pdf:
