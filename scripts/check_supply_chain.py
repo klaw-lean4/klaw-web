@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Supply-chain pinning gate for klaw-web (#17, klaw-lean4#1001).
+
+Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
+(positive/negative control self-tests):
+
+1. `.github/workflows/*.{yml,yaml}`: every `uses:` reference must be pinned to a
+   40-char lowercase commit SHA. Local composite actions under `.github/actions/`
+   are checked recursively and local reusable workflows must exist. `docker://`
+   images must carry an `@sha256:` digest. `gh pr merge` / `--auto` /
+   `enableAutoMerge` / `auto-merge` constructs are rejected (no automatic merges).
+2. `.github/dependabot.yml`: `version: 2` with exactly the `github-actions`
+   (`directory: "/"`) and `npm` (`directory: "/web"`) entries, each pinned to
+   `target-branch: "develop"`, `schedule.interval: "weekly"`, a bounded
+   `open-pull-requests-limit`, and the expected `commit-message.prefix`. Only
+   allowlisted keys are accepted and any auto-merge key is rejected.
+3. Node contract: `.nvmrc` pins an exact `x.y.z` version, `web/package.json`
+   declares exactly `engines.node = ">=x.y.z <major+1"`, every `setup-node` step
+   in every workflow pins the same exact `node-version` (no `node-version-file`),
+   and the root package entry of `web/package-lock.json` matches `engines`.
+
+Self-tests seed a temporary fixture from the real tree, prove the positive
+baseline passes, prove every negative mutation fails with its expected message,
+and prove valid additions still pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+from typing import Any, Callable
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+ACTION_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+DOCKER_DIGEST_RE = re.compile(r"^docker://[^\s@]+@sha256:[0-9a-f]{64}$")
+EXACT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+AUTO_MERGE_RE = re.compile(r"(?i)(?:--auto\b|\benableAutoMerge\b|\bauto[-_]?merge\b|\bautomerge\b)")
+GH_PR_MERGE_RE = re.compile(r"(?<![\w-])gh\s+pr\s+merge\b")
+
+ALLOWED_ECOSYSTEMS = {
+    "github-actions": {"directory": "/", "prefix": "ci(deps)"},
+    "npm": {"directory": "/web", "prefix": "chore(deps)"},
+}
+ALLOWED_UPDATE_KEYS = {
+    "package-ecosystem",
+    "directory",
+    "target-branch",
+    "schedule",
+    "open-pull-requests-limit",
+    "commit-message",
+}
+FORBIDDEN_KEY_TOKENS = ("auto", "merge")
+
+
+class YamlSubsetError(Exception):
+    """Raised when dependabot.yml leaves the strict block-YAML subset."""
+
+
+def strip_yaml_comment(line: str) -> str:
+    """Strip a YAML comment (`#` at start of line or after whitespace) outside quotes."""
+    quote: str | None = None
+    prev_ws = True
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                prev_ws = False
+                continue
+            if ch == '"':
+                quote = None
+            prev_ws = False
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    prev_ws = False
+                    continue
+                quote = None
+            prev_ws = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            prev_ws = False
+            i += 1
+            continue
+        if ch == "#" and prev_ws:
+            return line[:i]
+        prev_ws = ch.isspace()
+        i += 1
+    return line
+
+
+def _has_unquoted_brackets(s: str) -> bool:
+    quote: str | None = None
+    escaped = False
+    for ch in s:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch in "{}[]":
+            return True
+    return False
+
+
+def _unquote_scalar(raw: str, where: str) -> str:
+    s = raw.strip()
+    if not s:
+        return ""
+    if s[0] == '"':
+        if len(s) < 2 or s[-1] != '"':
+            raise YamlSubsetError(f"{where}: unterminated double-quoted scalar {raw!r}")
+        inner = s[1:-1]
+        if "\\" in inner or '"' in inner:
+            raise YamlSubsetError(f"{where}: unsupported double-quoted scalar {raw!r}")
+        return inner
+    if s[0] == "'":
+        if len(s) < 2 or s[-1] != "'":
+            raise YamlSubsetError(f"{where}: unterminated single-quoted scalar {raw!r}")
+        return s[1:-1].replace("''", "'")
+    if s[-1] in ('"', "'"):
+        raise YamlSubsetError(f"{where}: stray quote in scalar {raw!r}")
+    return s
+
+
+def _split_kv(text: str, where: str) -> tuple[str, str] | None:
+    quote: str | None = None
+    escaped = False
+    colon = -1
+    for i, ch in enumerate(text):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == ":" and (i + 1 == len(text) or text[i + 1].isspace()):
+            colon = i
+            break
+    if colon == -1:
+        return None
+    key = text[:colon].strip()
+    value = text[colon + 1:].strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+        raise YamlSubsetError(f"{where}: unsupported mapping key {key!r}")
+    return key, value
+
+
+def parse_yaml_subset(text: str, rel: str) -> Any:
+    """Parse the strict block-YAML subset used by `.github/dependabot.yml`."""
+    tokens: list[tuple[int, str, int]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        if "\r" in raw:
+            raise YamlSubsetError(f"{rel}:{lineno}: CRLF line endings are not supported")
+        if "\t" in raw:
+            raise YamlSubsetError(f"{rel}:{lineno}: tab indentation is forbidden")
+        line = strip_yaml_comment(raw).rstrip()
+        if not line.strip():
+            continue
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if stripped in ("---", "..."):
+            raise YamlSubsetError(f"{rel}:{lineno}: YAML document markers are forbidden")
+        if stripped[0] in "&*!|>%@`":
+            raise YamlSubsetError(f"{rel}:{lineno}: YAML indicator {stripped[0]!r} is forbidden")
+        if _has_unquoted_brackets(stripped):
+            raise YamlSubsetError(f"{rel}:{lineno}: flow-style brackets are forbidden (block style only)")
+        tokens.append((indent, stripped, lineno))
+
+    def parse_scalar(raw: str, where: str) -> str:
+        return _unquote_scalar(raw, where)
+
+    def parse_map(tokens_: list[tuple[int, str, int]], pos: int, indent: int) -> tuple[dict[str, Any], int]:
+        mapping: dict[str, Any] = {}
+        while pos < len(tokens_):
+            ind, content, ln = tokens_[pos]
+            if ind < indent:
+                break
+            if ind > indent:
+                raise YamlSubsetError(f"{rel}:{ln}: unexpected indentation")
+            if content == "-" or content.startswith("- "):
+                break
+            kv = _split_kv(content, f"{rel}:{ln}")
+            if kv is None:
+                raise YamlSubsetError(f"{rel}:{ln}: expected `key: value` mapping entry")
+            key, valstr = kv
+            pos += 1
+            if valstr == "":
+                if pos < len(tokens_) and tokens_[pos][0] > indent:
+                    val, pos = parse_block(tokens_, pos, tokens_[pos][0])
+                else:
+                    val = ""
+            else:
+                val = parse_scalar(valstr, f"{rel}:{ln}")
+            if key in mapping:
+                raise YamlSubsetError(f"{rel}:{ln}: duplicate key `{key}`")
+            mapping[key] = val
+        return mapping, pos
+
+    def parse_seq(tokens_: list[tuple[int, str, int]], pos: int, indent: int) -> tuple[list[Any], int]:
+        seq: list[Any] = []
+        while pos < len(tokens_):
+            ind, content, ln = tokens_[pos]
+            if ind < indent:
+                break
+            if ind > indent:
+                raise YamlSubsetError(f"{rel}:{ln}: unexpected indentation")
+            if not (content == "-" or content.startswith("- ")):
+                break
+            rest = content[1:].strip()
+            pos += 1
+            if rest == "":
+                if pos < len(tokens_) and tokens_[pos][0] > indent:
+                    val, pos = parse_block(tokens_, pos, tokens_[pos][0])
+                else:
+                    val = ""
+                seq.append(val)
+                continue
+            kv = _split_kv(rest, f"{rel}:{ln}")
+            if kv is None:
+                seq.append(parse_scalar(rest, f"{rel}:{ln}"))
+                continue
+            key, valstr = kv
+            item: dict[str, Any] = {}
+            if valstr == "":
+                if pos < len(tokens_) and tokens_[pos][0] > indent:
+                    sub_indent = tokens_[pos][0]
+                    # A nested mapping/list that belongs to this key.
+                    sub, pos = parse_block(tokens_, pos, sub_indent)
+                    item[key] = sub
+                else:
+                    item[key] = ""
+            else:
+                item[key] = parse_scalar(valstr, f"{rel}:{ln}")
+            if pos < len(tokens_) and tokens_[pos][0] > indent:
+                child_indent = tokens_[pos][0]
+                extra, pos = parse_map(tokens_, pos, child_indent)
+                for k2, v2 in extra.items():
+                    if k2 in item:
+                        raise YamlSubsetError(f"{rel}:{ln}: duplicate key `{k2}`")
+                    item[k2] = v2
+            seq.append(item)
+        return seq, pos
+
+    def parse_block(tokens_: list[tuple[int, str, int]], pos: int, indent: int) -> tuple[Any, int]:
+        content = tokens_[pos][1]
+        if content == "-" or content.startswith("- "):
+            return parse_seq(tokens_, pos, indent)
+        return parse_map(tokens_, pos, indent)
+
+    if not tokens:
+        raise YamlSubsetError(f"{rel}: file is empty")
+    root, pos = parse_block(tokens, 0, tokens[0][0])
+    if pos != len(tokens):
+        ln = tokens[pos][2]
+        raise YamlSubsetError(f"{rel}:{ln}: trailing content after document root")
+    return root
+
+
+def check_dependabot(root: pathlib.Path, errors: list[str]) -> None:
+    path = root / ".github" / "dependabot.yml"
+    rel = ".github/dependabot.yml"
+    if not path.is_file():
+        errors.append(f"{rel}: missing (Dependabot config cannot be verified; INV-03)")
+        return
+    try:
+        doc = parse_yaml_subset(path.read_text(encoding="utf-8"), rel)
+    except YamlSubsetError as exc:
+        errors.append(f"{rel}: {exc}")
+        return
+    if not isinstance(doc, dict):
+        errors.append(f"{rel}: top-level document must be a mapping")
+        return
+    extra_top = sorted(set(doc) - {"version", "updates"})
+    if extra_top:
+        errors.append(f"{rel}: unsupported top-level key(s) {extra_top}")
+    if doc.get("version") != "2":
+        errors.append(f"{rel}: `version` must be 2 (found {doc.get('version')!r})")
+    updates = doc.get("updates")
+    if not isinstance(updates, list) or not updates:
+        errors.append(f"{rel}: `updates` must be a non-empty list")
+        return
+    seen: dict[str, int] = {}
+    for idx, entry in enumerate(updates, 1):
+        where = f"{rel}: updates[{idx}]"
+        if not isinstance(entry, dict):
+            errors.append(f"{where}: entry must be a mapping")
+            continue
+        for key in entry:
+            lowered = str(key).lower()
+            if any(tok in lowered for tok in FORBIDDEN_KEY_TOKENS):
+                errors.append(f"{where}: automatic-merge/forbidden key `{key}` is not allowed")
+            elif key not in ALLOWED_UPDATE_KEYS:
+                errors.append(f"{where}: unsupported key `{key}` (allowlist: {sorted(ALLOWED_UPDATE_KEYS)})")
+        eco = entry.get("package-ecosystem")
+        if not isinstance(eco, str) or eco not in ALLOWED_ECOSYSTEMS:
+            errors.append(
+                f"{where}: `package-ecosystem` must be one of {sorted(ALLOWED_ECOSYSTEMS)} (found {eco!r})"
+            )
+            continue
+        seen[eco] = seen.get(eco, 0) + 1
+        spec = ALLOWED_ECOSYSTEMS[eco]
+        if entry.get("directory") != spec["directory"]:
+            errors.append(
+                f"{where} ({eco}): `directory` must be {spec['directory']!r} (found {entry.get('directory')!r})"
+            )
+        if entry.get("target-branch") != "develop":
+            errors.append(
+                f"{where} ({eco}): `target-branch` must be 'develop' (found {entry.get('target-branch')!r})"
+            )
+        schedule = entry.get("schedule")
+        if not isinstance(schedule, dict) or set(schedule) != {"interval"}:
+            errors.append(f"{where} ({eco}): `schedule` must define only `interval`")
+        elif schedule.get("interval") != "weekly":
+            errors.append(
+                f"{where} ({eco}): `schedule.interval` must be 'weekly' (found {schedule.get('interval')!r})"
+            )
+        limit = entry.get("open-pull-requests-limit")
+        if not isinstance(limit, str) or not re.fullmatch(r"[1-5]", limit):
+            errors.append(
+                f"{where} ({eco}): `open-pull-requests-limit` must be an integer from 1 to 5 (found {limit!r})"
+            )
+        commit_message = entry.get("commit-message")
+        if not isinstance(commit_message, dict) or set(commit_message) != {"prefix"}:
+            errors.append(f"{where} ({eco}): `commit-message` must define only `prefix`")
+        elif commit_message.get("prefix") != spec["prefix"]:
+            errors.append(
+                f"{where} ({eco}): `commit-message.prefix` must be {spec['prefix']!r} "
+                f"(found {commit_message.get('prefix')!r})"
+            )
+    for eco in sorted(ALLOWED_ECOSYSTEMS):
+        count = seen.get(eco, 0)
+        if count != 1:
+            errors.append(f"{rel}: expected exactly one `{eco}` update entry (found {count})")
+    if len(updates) != len(ALLOWED_ECOSYSTEMS):
+        errors.append(f"{rel}: `updates` must contain exactly {len(ALLOWED_ECOSYSTEMS)} entries (found {len(updates)})")
+
+
+def _collect_workflow_refs(
+    text: str, rel: str, errors: list[str]
+) -> list[tuple[int, str]]:
+    """Return (line number, uses ref) pairs outside block scalars and comments."""
+    refs: list[tuple[int, str]] = []
+    lines = text.splitlines()
+    in_block = False
+    block_parent_indent = 0
+    block_content_indent: int | None = None
+    block_re = re.compile(r":\s*[|>][+-]?\d*\s*$")
+    block_key_re = re.compile(
+        r"^\s*(?:-\s+)?['\"]?uses['\"]?\s*:\s*(\"[^\"]*\"|'[^']*'|[^\s,}]+)"
+    )
+    flow_key_re = re.compile(
+        r"(?:\{|,)\s*['\"]?uses['\"]?\s*:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)"
+    )
+    for lineno, raw in enumerate(lines, 1):
+        stripped = strip_yaml_comment(raw).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        if in_block:
+            if block_content_indent is None:
+                if indent > block_parent_indent:
+                    block_content_indent = indent
+                    continue
+                in_block = False
+            elif indent >= block_content_indent:
+                continue
+            else:
+                in_block = False
+                block_content_indent = None
+        if block_re.search(stripped):
+            dm = re.match(r"^(\s*)-\s+", stripped)
+            block_parent_indent = len(dm.group(1)) if dm else indent
+            in_block = True
+            block_content_indent = None
+            continue
+        if re.match(r"^\s*(?:-\s+)?\{", stripped):
+            for m in flow_key_re.finditer(stripped):
+                refs.append((lineno, _unquote_uses(m.group(1))))
+            continue
+        m = block_key_re.match(stripped)
+        if m:
+            refs.append((lineno, _unquote_uses(m.group(1))))
+    return refs
+
+
+def _unquote_uses(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _check_uses_ref(
+    root: pathlib.Path,
+    ref: str,
+    rel: str,
+    lineno: int,
+    errors: list[str],
+    seen_local: frozenset[str],
+    counter: list[int],
+) -> None:
+    counter[0] += 1
+    where = f"{rel}:{lineno}" if lineno else rel
+    if not ref:
+        errors.append(f"{where}: empty `uses:` reference")
+        return
+    if ref.startswith("./"):
+        local_rel = ref[2:].split("@", 1)[0].rstrip("/")
+        parts = local_rel.split("/")
+        if ".." in parts or local_rel.startswith("/") or "" in parts:
+            errors.append(f"{where}: local `uses: {ref}` must be a normalized repository-relative path")
+            return
+        if local_rel.startswith(".github/workflows/"):
+            if "@" in ref:
+                errors.append(f"{where}: local reusable workflow `{ref}` must not carry a ref")
+                return
+            if not (root / local_rel).is_file():
+                errors.append(f"{where}: local reusable workflow `{ref}` does not exist")
+            return
+        if not local_rel.startswith(".github/actions/"):
+            errors.append(f"{where}: local `uses: {ref}` must live under .github/actions/ or .github/workflows/")
+            return
+        if local_rel in seen_local:
+            errors.append(f"{where}: local action `{ref}` recurses")
+            return
+        action_file = next(
+            (
+                root / local_rel / name
+                for name in ("action.yml", "action.yaml")
+                if (root / local_rel / name).is_file()
+            ),
+            None,
+        )
+        if action_file is None:
+            errors.append(f"{where}: local action `{ref}` has no action.yml/action.yaml")
+            return
+        action_rel = str(action_file.relative_to(root))
+        for sub_ln, sub_ref in _collect_workflow_refs(action_file.read_text(encoding="utf-8"), action_rel, errors):
+            _check_uses_ref(root, sub_ref, action_rel, sub_ln, errors, seen_local | {local_rel}, counter)
+        return
+    if ref.startswith("docker://"):
+        if not DOCKER_DIGEST_RE.fullmatch(ref):
+            errors.append(f"{where}: container action `{ref}` must be pinned to `@sha256:<64 lowercase hex>`")
+        return
+    if not ACTION_REF_RE.fullmatch(ref):
+        errors.append(
+            f"{where}: action `{ref}` must be pinned to a 40-char lowercase commit SHA "
+            "(mutable tags/branches/short SHAs are forbidden; INV-08)"
+        )
+
+
+def check_workflows(root: pathlib.Path, errors: list[str]) -> tuple[int, int]:
+    wf_dir = root / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
+    if not wf_files:
+        errors.append(".github/workflows: no workflow files found (pinning gate cannot run; INV-03)")
+        return 0, 0
+    counter = [0]
+    for path in wf_files:
+        rel = f".github/workflows/{path.name}"
+        raw = path.read_text(encoding="utf-8")
+        for lineno, ref in _collect_workflow_refs(raw, rel, errors):
+            _check_uses_ref(root, ref, rel, lineno, errors, frozenset(), counter)
+        # Automatic merge is forbidden: no workflow may merge Dependabot/agent PRs.
+        for lineno, line in enumerate(raw.splitlines(), 1):
+            code = strip_yaml_comment(line)
+            if AUTO_MERGE_RE.search(code) or GH_PR_MERGE_RE.search(code):
+                errors.append(f"{rel}:{lineno}: automatic merge (`{line.strip()}`) is forbidden (#17)")
+    if counter[0] == 0:
+        errors.append(".github/workflows: no `uses:` references found (vacuous pinning gate; INV-03)")
+    return len(wf_files), counter[0]
+
+
+def _read_node_version(root: pathlib.Path, errors: list[str]) -> str | None:
+    nvmrc = root / ".nvmrc"
+    if not nvmrc.is_file():
+        errors.append(".nvmrc: missing (Node toolchain contract cannot be verified; INV-03)")
+        return None
+    lines = [line.strip() for line in nvmrc.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(lines) != 1 or not EXACT_VERSION_RE.fullmatch(lines[0]):
+        errors.append(".nvmrc: must contain exactly one exact `x.y.z` Node version")
+        return None
+    return lines[0]
+
+
+def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
+    version = _read_node_version(root, errors)
+    pkg_rel = "web/package.json"
+    pkg_path = root / "web" / "package.json"
+    engines: Any = None
+    if not pkg_path.is_file():
+        errors.append(f"{pkg_rel}: missing")
+    else:
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{pkg_rel}: invalid JSON ({exc})")
+            pkg = None
+        if isinstance(pkg, dict):
+            engines = pkg.get("engines")
+            if not isinstance(engines, dict) or set(engines) != {"node"}:
+                errors.append(f"{pkg_rel}: `engines` must define exactly one `node` key")
+            elif version is not None:
+                major = version.split(".", 1)[0]
+                expected = f">={version} <{int(major) + 1}"
+                if engines.get("node") != expected:
+                    errors.append(
+                        f"{pkg_rel}: `engines.node` must be {expected!r} to match .nvmrc {version} "
+                        f"(found {engines.get('node')!r})"
+                    )
+    lock_rel = "web/package-lock.json"
+    lock_path = root / "web" / "package-lock.json"
+    if lock_path.is_file():
+        try:
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            errors.append(f"{lock_rel}: invalid JSON ({exc})")
+            lock = None
+        if isinstance(lock, dict):
+            lock_root = lock.get("packages", {}).get("", {})
+            if isinstance(lock_root, dict):
+                if "engines" not in lock_root:
+                    errors.append(
+                        f"{lock_rel}: root package (packages['']) must record `engines` "
+                        "matching web/package.json"
+                    )
+                elif lock_root.get("engines") != engines:
+                    errors.append(
+                        f"{lock_rel}: root package `engines` {lock_root.get('engines')!r} does not match "
+                        f"{pkg_rel} `engines` {engines!r}"
+                    )
+
+    wf_dir = root / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
+    setup_node_steps = 0
+    for path in wf_files:
+        rel = f".github/workflows/{path.name}"
+        raw = path.read_text(encoding="utf-8")
+        lines = raw.splitlines()
+        stripped_lines = [strip_yaml_comment(line).rstrip() for line in lines]
+        for lineno, code in enumerate(stripped_lines, 1):
+            nm = re.match(r"^(\s*)(?:-\s+)?node-version\s*:\s*(.+?)\s*$", code)
+            if nm and version is not None:
+                found = _unquote_uses(nm.group(2))
+                if not EXACT_VERSION_RE.fullmatch(found):
+                    errors.append(f"{rel}:{lineno}: `node-version` `{found}` must pin an exact x.y.z")
+                elif found != version:
+                    errors.append(
+                        f"{rel}:{lineno}: `node-version` `{found}` must match .nvmrc `{version}`"
+                    )
+            if re.match(r"^\s*(?:-\s+)?node-version-file\s*:", code):
+                errors.append(f"{rel}:{lineno}: `node-version-file` is not allowed; pin `node-version` explicitly")
+        for lineno, code in enumerate(stripped_lines, 1):
+            um = re.match(r"^(\s*)(-\s+)?uses\s*:\s*actions/setup-node@[0-9a-f]{40}\b", code)
+            if not um:
+                continue
+            setup_node_steps += 1
+            if um.group(2) is None:
+                # Non-dash `uses:` sits inside a step whose `with:` shares its indent;
+                # the global `node-version` scan above already validates its value.
+                continue
+            step_indent = len(um.group(1))
+            found_versions = 0
+            for sub in stripped_lines[lineno:]:
+                if not sub.strip():
+                    continue
+                sub_indent = len(sub) - len(sub.lstrip(" "))
+                if sub_indent <= step_indent:
+                    break
+                vm = re.match(r"^\s*node-version\s*:\s*(.+?)\s*$", sub)
+                if vm:
+                    found_versions += 1
+                    found = _unquote_uses(vm.group(1))
+                    if version is not None and found != version:
+                        errors.append(
+                            f"{rel}:{lineno}: setup-node `node-version` `{found}` must match .nvmrc `{version}`"
+                        )
+            if found_versions == 0:
+                errors.append(f"{rel}:{lineno}: setup-node step must pin `with.node-version`")
+    if setup_node_steps == 0:
+        errors.append(".github/workflows: no `actions/setup-node` step found (Node contract vacuous; INV-03)")
+    return version
+
+
+def check_root(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    check_workflows(root, errors)
+    check_dependabot(root, errors)
+    check_node_contract(root, errors)
+    return errors
+
+
+def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
+    """Fixture-based positive/negative self-tests (INV-03/INV-10)."""
+    failures: list[str] = []
+    counts = {"negative": 0, "positive": 0}
+    seed_files = [
+        ".github/dependabot.yml",
+        ".nvmrc",
+        "web/package.json",
+        "web/package-lock.json",
+    ]
+    wf_dir = real_root / ".github" / "workflows"
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")) if wf_dir.is_dir() else []
+    if not wf_files:
+        return ["self-test seed missing: .github/workflows/*.yml"], 0, 0
+    for rel in seed_files:
+        if not (real_root / rel).is_file():
+            return [f"self-test seed missing: {rel}"], 0, 0
+
+    def seed_fixture(dst: pathlib.Path) -> None:
+        for rel in seed_files:
+            target = dst / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(real_root / rel, target)
+        (dst / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        for wf in wf_files:
+            shutil.copyfile(wf, dst / ".github" / "workflows" / wf.name)
+        actions_dir = real_root / ".github" / "actions"
+        if actions_dir.is_dir():
+            shutil.copytree(actions_dir, dst / ".github" / "actions")
+
+    with tempfile.TemporaryDirectory(prefix="klaw-web-supply-chain-") as base_str:
+        base = pathlib.Path(base_str)
+        pos_dir = base / "pos"
+        seed_fixture(pos_dir)
+        pos_errs = check_root(pos_dir)
+        if pos_errs:
+            return [f"self-test positive baseline failed: {e}" for e in pos_errs], 0, 0
+
+        def expect_fail(case: str, mutate: Callable[[pathlib.Path], None], expect: str) -> None:
+            counts["negative"] += 1
+            case_dir = base / case
+            try:
+                shutil.copytree(pos_dir, case_dir)
+                mutate(case_dir)
+            except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+                failures.append(f"self-test negative control `{case}` mutation failed: {exc}")
+                return
+            errs = check_root(case_dir)
+            if not errs:
+                failures.append(f"self-test negative control `{case}` unexpectedly passed")
+            elif not any(expect in e for e in errs):
+                failures.append(
+                    f"self-test negative control `{case}` failed without expected error {expect!r}: {errs}"
+                )
+
+        def expect_pass(case: str, mutate: Callable[[pathlib.Path], None]) -> None:
+            counts["positive"] += 1
+            case_dir = base / case
+            try:
+                shutil.copytree(pos_dir, case_dir)
+                mutate(case_dir)
+            except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+                failures.append(f"self-test positive control `{case}` mutation failed: {exc}")
+                return
+            errs = check_root(case_dir)
+            if errs:
+                failures.append(f"self-test positive control `{case}` failed: {errs}")
+
+        ci_rel = ".github/workflows/ci.yml"
+        first_sha = "11d5960a326750d5838078e36cf38b85af677262"
+
+        def replace_in(path: pathlib.Path, old: str, new: str, count: int = -1) -> None:
+            text = path.read_text(encoding="utf-8")
+            if old not in text:
+                raise AssertionError(f"mutation seed not found in {path.name}: {old!r}")
+            path.write_text(text.replace(old, new, count), encoding="utf-8")
+
+        def append_wf(d: pathlib.Path, line: str) -> None:
+            p = d / ci_rel
+            p.write_text(p.read_text(encoding="utf-8") + line, encoding="utf-8")
+
+        # 1-6: workflow action pinning
+        expect_fail(
+            "neg_unpinned_tag_action",
+            lambda d: append_wf(d, "      - uses: actions/checkout@v4\n"),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_moving_branch_action",
+            lambda d: replace_in(d / ci_rel, first_sha, "main", 1),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_uppercase_sha_action",
+            lambda d: replace_in(d / ci_rel, first_sha, first_sha.upper(), 1),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_short_sha_action",
+            lambda d: replace_in(d / ci_rel, first_sha, first_sha[:39], 1),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_flow_unpinned_uses",
+            lambda d: append_wf(d, "      - {uses: actions/checkout@v4}\n"),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_missing_workflows",
+            lambda d: [p.unlink() for p in (d / ".github" / "workflows").glob("*.yml")],
+            "no workflow files",
+        )
+        expect_fail(
+            "neg_workflow_auto_merge",
+            lambda d: append_wf(d, "      - run: gh pr merge 123 --auto\n"),
+            "automatic merge",
+        )
+        expect_fail(
+            "neg_local_action_missing",
+            lambda d: append_wf(d, "      - uses: ./.github/actions/missing\n"),
+            "has no action.yml",
+        )
+
+        # 7-12: dependabot.yml contract
+        expect_fail(
+            "neg_missing_dependabot",
+            lambda d: (d / ".github" / "dependabot.yml").unlink(),
+            "dependabot.yml: missing",
+        )
+        expect_fail(
+            "neg_dependabot_target_main",
+            lambda d: replace_in(d / ".github" / "dependabot.yml", 'target-branch: "develop"', 'target-branch: "main"', 1),
+            "target-branch",
+        )
+        expect_fail(
+            "neg_dependabot_interval_daily",
+            lambda d: replace_in(d / ".github" / "dependabot.yml", 'interval: "weekly"', 'interval: "daily"', 1),
+            "schedule.interval",
+        )
+        expect_fail(
+            "neg_dependabot_auto_merge",
+            lambda d: replace_in(
+                d / ".github" / "dependabot.yml",
+                '    schedule:\n',
+                '    auto-merge: true\n    schedule:\n',
+                1,
+            ),
+            "auto-merge",
+        )
+        expect_fail(
+            "neg_dependabot_missing_npm",
+            lambda d: replace_in(d / ".github" / "dependabot.yml", '"npm"', '"pip"', 1),
+            "package-ecosystem",
+        )
+        expect_fail(
+            "neg_dependabot_wrong_directory",
+            lambda d: replace_in(d / ".github" / "dependabot.yml", 'directory: "/web"', 'directory: "/"', 1),
+            "directory",
+        )
+        expect_fail(
+            "neg_dependabot_unbounded_limit",
+            lambda d: replace_in(d / ".github" / "dependabot.yml", "open-pull-requests-limit: 5", "open-pull-requests-limit: 50", 1),
+            "open-pull-requests-limit",
+        )
+        expect_fail(
+            "neg_dependabot_flow_style",
+            lambda d: (d / ".github" / "dependabot.yml").write_text(
+                "version: 2\nupdates: {package-ecosystem: npm}\n", encoding="utf-8"
+            ),
+            "flow-style brackets",
+        )
+
+        # 13-18: Node engine / .nvmrc / setup-node contract
+        def drop_engine(d: pathlib.Path) -> None:
+            p = d / "web" / "package.json"
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            obj.pop("engines", None)
+            p.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+        expect_fail("neg_missing_engine", drop_engine, "engines")
+        expect_fail(
+            "neg_engine_range_drift",
+            lambda d: replace_in(d / "web" / "package.json", ">=22.11.0 <23", ">=22.11.0"),
+            "engines.node",
+        )
+        expect_fail(
+            "neg_missing_nvmrc",
+            lambda d: (d / ".nvmrc").unlink(),
+            ".nvmrc: missing",
+        )
+        expect_fail(
+            "neg_nvmrc_drift",
+            lambda d: (d / ".nvmrc").write_text("22.12.0\n", encoding="utf-8"),
+            "engines.node",
+        )
+        expect_fail(
+            "neg_setup_node_drift",
+            lambda d: replace_in(d / ci_rel, "node-version: 22.11.0", "node-version: 22.12.0", 1),
+            "node-version",
+        )
+        expect_fail(
+            "neg_setup_node_file",
+            lambda d: replace_in(d / ci_rel, "          node-version: 22.11.0\n", "          node-version-file: .nvmrc\n", 1),
+            "node-version-file",
+        )
+
+        # Positive controls: valid additions still pass.
+        expect_pass(
+            "pos_extra_pinned_action",
+            lambda d: append_wf(d, f"      - uses: actions/checkout@{first_sha} # v4\n"),
+        )
+        expect_pass(
+            "pos_dependabot_comment",
+            lambda d: replace_in(
+                d / ".github" / "dependabot.yml",
+                "updates:\n",
+                "# auto-merge: false is documented only as a comment\nupdates:\n",
+                1,
+            ),
+        )
+
+    return failures, counts["negative"], counts["positive"]
+
+
+def run_all(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    self_test_failures, _, _ = run_self_tests(root)
+    errors.extend(self_test_failures)
+    errors.extend(check_root(root))
+    return errors
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Supply-chain pinning gate (workflow SHA pins, dependabot.yml, Node contract).",
+        allow_abbrev=False,
+    )
+    ap.add_argument("--root", default=None, help="Repository root (defaults to parent of scripts/)")
+    args = ap.parse_args()
+    root = pathlib.Path(args.root).resolve() if args.root else pathlib.Path(__file__).resolve().parent.parent
+
+    try:
+        failures, neg_count, pos_count = run_self_tests(root)
+        errors = check_root(root)
+        errors.extend(failures)
+    except Exception as exc:  # noqa: BLE001 - fail closed with a clean diagnostic
+        print(f"FAIL: supply-chain check crashed: {exc}", file=sys.stderr)
+        return 1
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        print(f"supply-chain check failed: {len(errors)} issue(s)", file=sys.stderr)
+        return 1
+    wf_count, uses_count = check_workflows(root, [])
+    version = _read_node_version(root, [])
+    print(
+        f"supply-chain check ok ({wf_count} workflow files, {uses_count} pinned uses, "
+        f"dependabot github-actions+/ npm+/web weekly target develop, node {version}; "
+        f"self-tests {neg_count} negative + {pos_count} positive ok)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
