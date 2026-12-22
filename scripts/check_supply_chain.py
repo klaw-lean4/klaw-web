@@ -16,8 +16,10 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    allowlisted keys are accepted and any auto-merge key is rejected.
 3. Node contract: `.nvmrc` pins an exact `x.y.z` version, `web/package.json`
    declares exactly `engines.node = ">=x.y.z <major+1"`, every `setup-node` step
-   in every workflow pins the same exact `node-version` (no `node-version-file`),
-   and the root package entry of `web/package-lock.json` matches `engines`.
+   (case-insensitively across workflows and local composite actions under
+   `.github/actions/`) pins the same exact `node-version` (no `node-version-file`
+   in block or flow mappings), and the root package entry of
+   `web/package-lock.json` matches `engines`.
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
@@ -39,6 +41,9 @@ SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ACTION_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
 DOCKER_DIGEST_RE = re.compile(r"^docker://[^\s@]+@sha256:[0-9a-f]{64}$")
 EXACT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+SETUP_NODE_RE = re.compile(r"^actions/setup-node(?:/[^@]*)?(?:@|$)", re.IGNORECASE)
+NODE_PROPS_RE = re.compile(r"^(?:(?:&[A-Za-z0-9_.-]+|![!<>\w./:-]*)(?:\s+|$))+")
+GHA_EXPR_RE = re.compile(r"\$\{\{.*?\}\}")
 AUTO_MERGE_RE = re.compile(r"(?i)(?:--auto\b|auto[-_]?merge|automerge)")
 GH_PR_MERGE_RE = re.compile(r"(?<![\w-])gh\s+pr\s+merge\b")
 
@@ -117,6 +122,130 @@ def _has_unquoted_brackets(s: str) -> bool:
             quote = ch
         elif ch in "{}[]":
             return True
+    return False
+
+
+def _strip_node_props(s: str) -> str:
+    """Strip leading YAML 1.2 node properties (`&anchor`, `!tag`) from a node token."""
+    return NODE_PROPS_RE.sub("", s.strip()).strip()
+
+
+def _mask_gha_exprs(s: str) -> str:
+    """Replace `${{ ... }}` expressions so their braces are not mistaken for YAML flow maps."""
+    return GHA_EXPR_RE.sub("__GHA_EXPR__", s)
+
+
+def _strip_quoted_and_exprs(s: str) -> str:
+    """Replace single/double-quoted spans and `${{ ... }}` with neutral placeholders."""
+    masked = _mask_gha_exprs(s)
+    out: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in masked:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+                out.append("Q")
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _has_yaml_flow_brace(s: str) -> bool:
+    unq = _strip_quoted_and_exprs(s)
+    return "{" in unq or "}" in unq
+
+
+def _flow_containers_balanced(s: str) -> bool:
+    """True when all YAML `{...}` and `[...]` outside quotes and `${{ ... }}` balance on one line."""
+    masked = _mask_gha_exprs(s)
+    quote: str | None = None
+    escaped = False
+    stack: list[str] = []
+    for ch in masked:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in "}]":
+            if not stack or stack[-1] != ch:
+                return False
+            stack.pop()
+    return not stack and quote is None
+
+
+def _extract_flow_mappings(s: str) -> list[str]:
+    """Return every balanced `{...}` YAML flow-mapping substring on `s` (outer and nested)."""
+    out: list[str] = []
+    quote: str | None = None
+    escaped = False
+    starts: list[int] = []
+    gha_depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if gha_depth > 0:
+            if ch == "}" and i + 1 < n and s[i + 1] == "}":
+                gha_depth -= 1
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "$" and i + 2 < n and s[i + 1] == "{" and s[i + 2] == "{":
+            gha_depth += 1
+            i += 3
+            continue
+        if ch == "{":
+            starts.append(i)
+        elif ch == "}" and starts:
+            st = starts.pop()
+            out.append(s[st : i + 1])
+        i += 1
+    return out
+
+
+def _has_yaml_alias_or_merge(s: str) -> bool:
+    """Detect YAML alias (`*name`) or merge key (`<<:`) outside quotes and `${{ ... }}`."""
+    unq = _strip_quoted_and_exprs(s)
+    if re.search(r"(?:^\s*(?:-\s+)?|[{,]\s*)<<\s*:", unq):
+        return True
+    if re.match(r"^\s*-\s+(?:![^\s]+\s+)*\*[A-Za-z0-9_.-]+(?:\s|$)", unq):
+        return True
+    if re.search(r":\s+(?:![^\s]+\s+)*\*[A-Za-z0-9_.-]+(?:\s*[,}\]]|\s*$)", unq):
+        return True
+    if re.search(r"[\[{,]\s*(?:![^\s]+\s+)*\*[A-Za-z0-9_.-]+(?:\s*[,}\]]|\s*$)", unq):
+        return True
     return False
 
 
@@ -394,12 +523,7 @@ def _collect_workflow_refs(
     block_parent_indent = 0
     block_content_indent: int | None = None
     block_re = re.compile(r":\s*[|>][+-]?\d*\s*$")
-    block_key_re = re.compile(
-        r"^\s*(?:-\s+)?['\"]?uses['\"]?\s*:\s*(\"[^\"]*\"|'[^']*'|[^\s,}]+)"
-    )
-    flow_key_re = re.compile(
-        r"(?:\{|,)\s*['\"]?uses['\"]?\s*:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)"
-    )
+    block_uses_re = re.compile(r"^['\"]?uses['\"]?\s*:(.*)$")
     for lineno, raw in enumerate(lines, 1):
         stripped = strip_yaml_comment(raw).rstrip()
         if not stripped.strip():
@@ -422,22 +546,37 @@ def _collect_workflow_refs(
             in_block = True
             block_content_indent = None
             continue
-        if re.match(r"^\s*(?:-\s+)?\{", stripped):
+        if _has_yaml_alias_or_merge(stripped):
+            errors.append(
+                f"{rel}:{lineno}: YAML alias/merge indirection is forbidden; inline pinned steps explicitly (INV-08)"
+            )
+        if _has_yaml_flow_brace(stripped):
             # Multi-line flow mappings could hide a `uses:` value on a continuation
             # line; reject them outright (block style only, fail closed; INV-08).
-            if not _flow_braces_balanced(stripped):
+            if not _flow_containers_balanced(stripped):
                 errors.append(
                     f"{rel}:{lineno}: multi-line flow mapping is forbidden (block style only; INV-08)"
                 )
                 continue
-            if re.search(r"[{,]\s*['\"]?uses['\"]?\s*:\s*(?:[,}]|$)", stripped):
-                refs.append((lineno, ""))
-            for m in flow_key_re.finditer(stripped):
-                refs.append((lineno, _unquote_uses(m.group(1))))
+            for fmap in _extract_flow_mappings(stripped):
+                parsed_fmap = _parse_flow_mapping(fmap)
+                if parsed_fmap is None:
+                    if re.search(r"[{,]\s*(?:(?:&[A-Za-z0-9_.-]+|![^\s:]+)\s+)*['\"]?uses['\"]?\s*:", fmap):
+                        refs.append((lineno, ""))
+                    continue
+                if "uses" in parsed_fmap:
+                    refs.append((lineno, _unquote_uses(_strip_node_props(parsed_fmap["uses"]))))
             continue
-        m = block_key_re.match(stripped)
+        cand = stripped.lstrip(" ")
+        if cand == "-":
+            cand = ""
+        elif cand.startswith("- "):
+            cand = cand[2:].lstrip(" ")
+        cand = _strip_node_props(cand)
+        m = block_uses_re.match(cand)
         if m:
-            refs.append((lineno, _unquote_uses(m.group(1))))
+            raw_val = _strip_node_props(m.group(1).strip())
+            refs.append((lineno, _unquote_uses(raw_val) if raw_val else ""))
     return refs
 
 
@@ -509,7 +648,7 @@ def _check_uses_ref(
 
 def check_workflows(root: pathlib.Path, errors: list[str]) -> tuple[int, int]:
     wf_dir = root / ".github" / "workflows"
-    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")) if wf_dir.is_dir() else []
     if not wf_files:
         errors.append(".github/workflows: no workflow files found (pinning gate cannot run; INV-03)")
         return 0, 0
@@ -524,6 +663,16 @@ def check_workflows(root: pathlib.Path, errors: list[str]) -> tuple[int, int]:
             code = strip_yaml_comment(line)
             if AUTO_MERGE_RE.search(code) or GH_PR_MERGE_RE.search(code):
                 errors.append(f"{rel}:{lineno}: automatic merge (`{line.strip()}`) is forbidden (#17)")
+    actions_dir = root / ".github" / "actions"
+    if actions_dir.is_dir():
+        action_files = sorted(actions_dir.rglob("action.yml")) + sorted(actions_dir.rglob("action.yaml"))
+        for action_file in action_files:
+            action_rel = action_file.relative_to(root).as_posix()
+            action_raw = action_file.read_text(encoding="utf-8")
+            for lineno, line in enumerate(action_raw.splitlines(), 1):
+                code = strip_yaml_comment(line)
+                if AUTO_MERGE_RE.search(code) or GH_PR_MERGE_RE.search(code):
+                    errors.append(f"{action_rel}:{lineno}: automatic merge (`{line.strip()}`) is forbidden (#17)")
     if counter[0] == 0:
         errors.append(".github/workflows: no `uses:` references found (vacuous pinning gate; INV-03)")
     return len(wf_files), counter[0]
@@ -605,9 +754,10 @@ def _split_flow_items(text: str) -> list[str]:
 
 def _split_flow_kv(item: str) -> tuple[str, str] | None:
     """Split `key: value` outside quotes; returns (unquoted key, raw value) or None."""
+    cleaned = _strip_node_props(item)
     quote: str | None = None
     escaped = False
-    for i, ch in enumerate(item):
+    for i, ch in enumerate(cleaned):
         if quote is not None:
             if escaped:
                 escaped = False
@@ -619,17 +769,17 @@ def _split_flow_kv(item: str) -> tuple[str, str] | None:
         if ch in ('"', "'"):
             quote = ch
         elif ch == ":":
-            key = _unquote_uses(item[:i])
+            key = _unquote_uses(_strip_node_props(cleaned[:i]))
             if not key:
                 return None
-            return key, item[i + 1:].strip()
+            return key, _strip_node_props(cleaned[i + 1:].strip())
     return None
 
 
 def _parse_flow_mapping(text: str) -> dict[str, str] | None:
     """Parse a single-line flow mapping `{k: v, ...}`; None when malformed or multi-line."""
-    s = text.strip()
-    if not (s.startswith("{") and s.endswith("}")) or not _flow_braces_balanced(s):
+    s = _strip_node_props(text.strip())
+    if not (s.startswith("{") and s.endswith("}")) or not _flow_containers_balanced(s):
         return None
     result: dict[str, str] = {}
     for item in _split_flow_items(s[1:-1]):
@@ -659,8 +809,9 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
             i += 1
             continue
         dash_indent = len(m.group(1)) if m else len(dash_only.group(1))
-        rest = m.group(2).strip() if m else ""
-        rest_col = m.start(2) if m else None
+        raw_rest = m.group(2).strip() if m else ""
+        rest = _strip_node_props(raw_rest) if raw_rest else ""
+        rest_col = (m.start(2) if rest else None) if m else None
         # Step span: following lines indented deeper than the dash.
         end = i + 1
         while end < total:
@@ -679,12 +830,12 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
                 i = end
                 continue
             if "uses" in flow:
-                uses_ref = _unquote_uses(flow["uses"])
+                uses_ref = _unquote_uses(_strip_node_props(flow["uses"]))
                 uses_lineno = lineno
             if "with" in flow:
                 with_flow = _parse_flow_mapping(flow["with"])
                 if with_flow is not None and "node-version" in with_flow:
-                    node_versions.append((lineno, with_flow["node-version"]))
+                    node_versions.append((lineno, _strip_node_props(with_flow["node-version"])))
         else:
             if rest:
                 map_indent = rest_col
@@ -697,7 +848,7 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
                 if map_indent is None:
                     map_indent = sub_indent
                 if sub_indent == map_indent and not re.match(r"^\s*-\s", sub):
-                    entries.append((ln, sub.strip()))
+                    entries.append((ln, _strip_node_props(sub.strip())))
             if map_indent is not None:
                 for entry_lineno, entry in entries:
                     km = re.match(
@@ -708,7 +859,7 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
                     key = km.group(1) if km.group(1) is not None else (
                         km.group(2) if km.group(2) is not None else km.group(3)
                     )
-                    val = km.group(4).strip()
+                    val = _strip_node_props(km.group(4).strip())
                     if key == "uses":
                         uses_ref = _unquote_uses(val)
                         uses_lineno = entry_lineno
@@ -716,7 +867,7 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
                         if val.startswith("{"):
                             with_flow = _parse_flow_mapping(val)
                             if with_flow is not None and "node-version" in with_flow:
-                                node_versions.append((entry_lineno, with_flow["node-version"]))
+                                node_versions.append((entry_lineno, _strip_node_props(with_flow["node-version"])))
                         elif val == "":
                             child_lines = [
                                 (ln, sub)
@@ -734,8 +885,8 @@ def _collect_setup_node_steps(raw: str) -> list[tuple[int, str, list[tuple[int, 
                                     continue
                                 vm = re.match(r"^\s*node-version\s*:\s*(.*)$", sub)
                                 if vm:
-                                    node_versions.append((ln, vm.group(1).strip()))
-        if uses_ref is not None and re.match(r"^actions/setup-node(?:@|$)", uses_ref):
+                                    node_versions.append((ln, _strip_node_props(vm.group(1).strip())))
+        if uses_ref is not None and SETUP_NODE_RE.match(uses_ref):
             found.append((uses_lineno, uses_ref, node_versions))
         i = end
     return found
@@ -789,34 +940,90 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
                     )
 
     wf_dir = root / ".github" / "workflows"
-    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
-    setup_node_steps = 0
-    for path in wf_files:
-        rel = f".github/workflows/{path.name}"
-        raw = path.read_text(encoding="utf-8")
-        lines = raw.splitlines()
-        stripped_lines = [strip_yaml_comment(line).rstrip() for line in lines]
-        for lineno, code in enumerate(stripped_lines, 1):
-            nm = re.match(r"^(\s*)(?:-\s+)?node-version\s*:\s*(.+?)\s*$", code)
-            if nm and version is not None:
-                found = _unquote_uses(nm.group(2))
-                if not EXACT_VERSION_RE.fullmatch(found):
-                    errors.append(f"{rel}:{lineno}: `node-version` `{found}` must pin an exact x.y.z")
-                elif found != version:
-                    errors.append(
-                        f"{rel}:{lineno}: `node-version` `{found}` must match .nvmrc `{version}`"
+    wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")) if wf_dir.is_dir() else []
+    reachable_actions: set[pathlib.Path] = set()
+
+    def _walk_local_actions(text: str, rel: str, seen: frozenset[str]) -> None:
+        for _, ref in _collect_workflow_refs(text, rel, []):
+            if not ref.startswith("./"):
+                continue
+            local_rel = ref[2:].split("@", 1)[0].rstrip("/")
+            parts = local_rel.split("/")
+            if ".." in parts or local_rel.startswith("/") or "" in parts:
+                continue
+            if not local_rel.startswith(".github/actions/") or local_rel in seen:
+                continue
+            for name in ("action.yml", "action.yaml"):
+                cand = root / local_rel / name
+                if cand.is_file():
+                    reachable_actions.add(cand)
+                    _walk_local_actions(
+                        cand.read_text(encoding="utf-8"),
+                        cand.relative_to(root).as_posix(),
+                        seen | {local_rel},
                     )
-            if re.match(r"^\s*(?:-\s+)?node-version-file\s*:", code):
-                errors.append(f"{rel}:{lineno}: `node-version-file` is not allowed; pin `node-version` explicitly")
-        for uses_lineno, uses_ref, node_versions in _collect_setup_node_steps(raw):
-            setup_node_steps += 1
+                    break
+
+    for wf_path in wf_files:
+        _walk_local_actions(wf_path.read_text(encoding="utf-8"), f".github/workflows/{wf_path.name}", frozenset())
+
+    actions_dir = root / ".github" / "actions"
+    action_files = (
+        sorted(actions_dir.rglob("action.yml")) + sorted(actions_dir.rglob("action.yaml"))
+        if actions_dir.is_dir()
+        else []
+    )
+    scan_targets: list[tuple[pathlib.Path, str, bool]] = [
+        (p, f".github/workflows/{p.name}", True) for p in wf_files
+    ] + [
+        (p, p.relative_to(root).as_posix(), p in reachable_actions) for p in action_files
+    ]
+
+    setup_node_steps = 0
+    for path, rel, counts_for_non_vacuous in scan_targets:
+        raw = path.read_text(encoding="utf-8")
+        for lineno, code in _workflow_code_lines(raw):
+            if _has_yaml_flow_brace(code) and _flow_containers_balanced(code):
+                for fmap in _extract_flow_mappings(code):
+                    parsed_fmap = _parse_flow_mapping(fmap)
+                    if parsed_fmap is None:
+                        continue
+                    if "node-version-file" in parsed_fmap:
+                        errors.append(
+                            f"{rel}:{lineno}: `node-version-file` is not allowed; pin `node-version` explicitly"
+                        )
+                    if "node-version" in parsed_fmap and version is not None:
+                        found = _unquote_uses(_strip_node_props(parsed_fmap["node-version"]))
+                        if not EXACT_VERSION_RE.fullmatch(found):
+                            errors.append(f"{rel}:{lineno}: `node-version` `{found}` must pin an exact x.y.z")
+                        elif found != version:
+                            errors.append(
+                                f"{rel}:{lineno}: `node-version` `{found}` must match .nvmrc `{version}`"
+                            )
+            else:
+                nm = re.match(r"^(\s*)(?:-\s+)?node-version\s*:\s*(.+?)\s*$", code)
+                if nm and version is not None:
+                    found = _unquote_uses(_strip_node_props(nm.group(2)))
+                    if not EXACT_VERSION_RE.fullmatch(found):
+                        errors.append(f"{rel}:{lineno}: `node-version` `{found}` must pin an exact x.y.z")
+                    elif found != version:
+                        errors.append(
+                            f"{rel}:{lineno}: `node-version` `{found}` must match .nvmrc `{version}`"
+                        )
+                if re.match(r"^\s*(?:-\s+)?(?:(?:&[A-Za-z0-9_.-]+|![^\s]+)\s+)*['\"]?node-version-file['\"]?\s*:", code):
+                    errors.append(f"{rel}:{lineno}: `node-version-file` is not allowed; pin `node-version` explicitly")
+        collected = _collect_setup_node_steps(raw)
+        collected_lines = {u_ln for u_ln, _, _ in collected}
+        for uses_lineno, uses_ref, node_versions in collected:
+            if counts_for_non_vacuous:
+                setup_node_steps += 1
             if not node_versions:
                 errors.append(
                     f"{rel}:{uses_lineno}: setup-node step must pin `with.node-version` (found `{uses_ref}`)"
                 )
                 continue
             for v_lineno, raw_value in node_versions:
-                found = _unquote_uses(raw_value)
+                found = _unquote_uses(_strip_node_props(raw_value))
                 if not EXACT_VERSION_RE.fullmatch(found):
                     errors.append(
                         f"{rel}:{v_lineno}: setup-node `node-version` `{found}` must pin an exact x.y.z"
@@ -825,6 +1032,11 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
                     errors.append(
                         f"{rel}:{v_lineno}: setup-node `node-version` `{found}` must match .nvmrc `{version}`"
                     )
+        for ref_lineno, ref_val in _collect_workflow_refs(raw, rel, []):
+            if SETUP_NODE_RE.match(ref_val) and ref_lineno not in collected_lines:
+                errors.append(
+                    f"{rel}:{ref_lineno}: setup-node step must pin `with.node-version` (found `{ref_val}`)"
+                )
     if setup_node_steps == 0:
         errors.append(".github/workflows: no `actions/setup-node` step found (Node contract vacuous; INV-03)")
     return version
@@ -913,8 +1125,8 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         if seed_version is None:
             return ["self-test seed missing: valid .nvmrc"], 0, 0
         ci_text = (real_root / ci_rel).read_text(encoding="utf-8") if (real_root / ci_rel).is_file() else ""
-        checkout_match = re.search(r"actions/checkout@([0-9a-f]{40})\b", ci_text)
-        setup_node_match = re.search(r"actions/setup-node@([0-9a-f]{40})\b", ci_text)
+        checkout_match = re.search(r"actions/checkout@([0-9a-f]{40})\b", ci_text, re.IGNORECASE)
+        setup_node_match = re.search(r"actions/setup-node@([0-9a-f]{40})\b", ci_text, re.IGNORECASE)
         if not checkout_match:
             return ["self-test seed missing: pinned actions/checkout SHA in ci.yml"], 0, 0
         if not setup_node_match:
@@ -937,9 +1149,30 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 raise AssertionError(f"mutation seed not found in {path.name}: {old!r}")
             path.write_text(text.replace(old, new, count), encoding="utf-8")
 
+        def regex_sub_in(path: pathlib.Path, pattern: str, repl: str, count: int = 1, flags: int = re.M) -> None:
+            text = path.read_text(encoding="utf-8")
+            updated, n = re.subn(pattern, repl, text, count=count, flags=flags)
+            if n == 0 or updated == text:
+                raise AssertionError(f"mutation regex not matched in {path.name}: {pattern!r}")
+            path.write_text(updated, encoding="utf-8")
+
         def append_wf(d: pathlib.Path, line: str) -> None:
             p = d / ci_rel
             p.write_text(p.read_text(encoding="utf-8") + line, encoding="utf-8")
+
+        def write_composite_action(d: pathlib.Path, rel_dir: str, steps_yaml: str) -> None:
+            action_file = d / ".github" / "actions" / rel_dir / "action.yml"
+            action_file.parent.mkdir(parents=True, exist_ok=True)
+            action_file.write_text(
+                "name: Test Composite\n"
+                "description: Fixture composite action\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                + steps_yaml,
+                encoding="utf-8",
+            )
+            append_wf(d, f"      - uses: ./.github/actions/{rel_dir}\n")
 
         # 1-6: workflow action pinning
         expect_fail(
@@ -966,6 +1199,24 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             "neg_flow_unpinned_uses",
             lambda d: append_wf(d, "      - {uses: actions/checkout@v4}\n"),
             "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_yaml_anchor_flow_unpinned_uses",
+            lambda d: append_wf(d, "      - &s {uses: actions/checkout@v4}\n"),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_yaml_anchor_value_unpinned_uses",
+            lambda d: append_wf(d, "      - uses: &u actions/checkout@v4\n"),
+            "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_yaml_alias_step_indirection",
+            lambda d: append_wf(
+                d,
+                f"      - &s {{uses: actions/checkout@{first_sha}}}\n      - *s\n",
+            ),
+            "YAML alias/merge indirection is forbidden",
         )
         expect_fail(
             "neg_multiline_flow_uses",
@@ -1034,7 +1285,12 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         )
         expect_fail(
             "neg_dependabot_unbounded_limit",
-            lambda d: replace_in(d / ".github" / "dependabot.yml", "open-pull-requests-limit: 5", "open-pull-requests-limit: 50", 1),
+            lambda d: regex_sub_in(
+                d / ".github" / "dependabot.yml",
+                r"^(\s*open-pull-requests-limit:\s*)\S+",
+                r"\g<1>50",
+                count=1,
+            ),
             "open-pull-requests-limit",
         )
         expect_fail(
@@ -1136,11 +1392,106 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             ),
             "must match .nvmrc",
         )
+        expect_fail(
+            "neg_setup_node_case_variant_missing_version",
+            lambda d: append_wf(
+                d,
+                f"      - uses: Actions/Setup-Node@{setup_node_sha} # v4\n",
+            ),
+            "setup-node step must pin `with.node-version`",
+        )
+        expect_fail(
+            "neg_setup_node_case_variant_flow_missing_version",
+            lambda d: append_wf(
+                d,
+                f"      - {{uses: ACTIONS/SETUP-NODE@{setup_node_sha}}}\n",
+            ),
+            "setup-node step must pin `with.node-version`",
+        )
+        expect_fail(
+            "neg_composite_action_setup_node_missing_version",
+            lambda d: write_composite_action(
+                d,
+                "setup",
+                f"    - uses: actions/setup-node@{setup_node_sha} # v4\n",
+            ),
+            "setup-node step must pin `with.node-version`",
+        )
+        expect_fail(
+            "neg_composite_action_setup_node_drift",
+            lambda d: write_composite_action(
+                d,
+                "setup",
+                f"    - uses: Actions/Setup-Node@{setup_node_sha} # v4\n"
+                "      with:\n"
+                f"        node-version: {drift_version}\n",
+            ),
+            "must match .nvmrc",
+        )
+        expect_fail(
+            "neg_setup_node_flow_with_version_and_file",
+            lambda d: append_wf(
+                d,
+                f"      - {{uses: actions/setup-node@{setup_node_sha}, with: {{node-version: {seed_version}, node-version-file: .nvmrc}}}}\n",
+            ),
+            "node-version-file",
+        )
+        expect_fail(
+            "neg_setup_node_block_flow_with_version_and_file",
+            lambda d: append_wf(
+                d,
+                "      - name: Block step with flow with and node-version-file\n"
+                f"        uses: actions/setup-node@{setup_node_sha} # v4\n"
+                f"        with: {{node-version: {seed_version}, node-version-file: .nvmrc}}\n",
+            ),
+            "node-version-file",
+        )
 
         # Positive controls: valid additions still pass.
         expect_pass(
             "pos_extra_pinned_action",
             lambda d: append_wf(d, f"      - uses: actions/checkout@{first_sha} # v4\n"),
+        )
+        expect_pass(
+            "pos_yaml_anchor_pinned_uses",
+            lambda d: append_wf(d, f"      - &s {{uses: actions/checkout@{first_sha}}}\n"),
+        )
+        expect_pass(
+            "pos_setup_node_case_variant_pinned",
+            lambda d: append_wf(
+                d,
+                f"      - uses: Actions/Setup-Node@{setup_node_sha} # v4\n"
+                "        with:\n"
+                f"          node-version: {seed_version}\n",
+            ),
+        )
+        expect_pass(
+            "pos_composite_action_setup_node_valid",
+            lambda d: write_composite_action(
+                d,
+                "setup",
+                f"    - uses: Actions/Setup-Node@{setup_node_sha} # v4\n"
+                "      with:\n"
+                f"        node-version: {seed_version}\n",
+            ),
+        )
+        def mutate_dependabot_alt_allowed_limit(d: pathlib.Path) -> None:
+            dep_path = d / ".github" / "dependabot.yml"
+            text = dep_path.read_text(encoding="utf-8")
+            pat = re.compile(r"^(\s*open-pull-requests-limit:\s*)(\S+)", re.M)
+            if not pat.search(text):
+                raise AssertionError("mutation regex not matched in dependabot.yml: open-pull-requests-limit")
+
+            def _flip_limit(mm: re.Match[str]) -> str:
+                cur = _unquote_uses(mm.group(2))
+                nxt = "1" if cur == "3" else "3"
+                return mm.group(1) + nxt
+
+            dep_path.write_text(pat.sub(_flip_limit, text), encoding="utf-8")
+
+        expect_pass(
+            "pos_dependabot_allowed_limit_alt",
+            mutate_dependabot_alt_allowed_limit,
         )
         expect_pass(
             "pos_setup_node_non_dash_form",
