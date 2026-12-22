@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-22
+
+- [전체 / all] 해설서 정본을 klaw-web으로 확정하고, 허브 전용 편집(현행화·표·제목 정합)을 정본에 동기화했습니다. 웹 전용 편집(분할 경로 표기, guide 검사·PDF 기계장치, 재분석 수치)은 보존했습니다. (#31)
+- [all] Confirmed klaw-web as the canonical guide home and synced hub-only edits (refresh, table/title consistency) into it, preserving web-only edits (split-path notation, guide checker/PDF machinery, re-analysis figures). (#31)
+
 ## 2026-12-20
 
 - [Lean 기초·용어집(en)·자주 묻는 질문(한·영) / lean-basics, glossary, faq] 표 열 수와 제목 단계를 맞췄습니다 — ko 05 연산자 표의 `||` 는 `\|\|` 로 이스케이프하고, en 90 용어표 두 행은 3열로 합치고, ko·en 91 질문 제목은 `###` 에서 `##` 로 올렸습니다. 본문 구조 검사(표 행 열 수·제목 단계 건너뜀)도 함께 추가했습니다. (#789)
