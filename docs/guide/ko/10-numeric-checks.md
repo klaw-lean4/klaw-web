@@ -303,18 +303,6 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 
 수치는 규범 충돌 검사(9장)에서도 쓰입니다. "30일 이내에 신고하여야 한다"와 "60일 이내에는 신고할 수 없다"처럼 한정어가 수치이면, 문자열이 아니라 구간으로 비교합니다. 의무 구간 [0, 30]이 금지 구간 [0, 60]에 포함되므로 피할 수 없는 충돌 후보로 남고(`Restrict.window_unavoidable`), 포함되지 않으면 공존 증인을 커널이 확인합니다(`Checks/I*.lean`). `docs/RIGOR.md` 12.4절에 따르면 법률 4,506건에서는 아직 이 경우에 해당하는 쌍이 없고, 시간·금액이 규범 IR의 칸으로 올라가면 생길 것으로 적고 있습니다.
 
-## 정리
-
-```text
-수치 읽기: 단위 정규화 (원·일·개월·명·비율), 복합 값 합치기, 관계어 → 구간, 산술식 → 식 나무
-
-수치 불일치   같은 (가족, 주체, 행위, 단위) 구간이 서로소       Q*  disjointQ_sound
-과태료 상한   금액 ≤ 상한 (본문·별표)                         W*  Fine.all_within / P* Fine.over
-기한 모순     차이 제약의 음의 순환 → 승수                      Z*  Farkas.check_sound
-누진 구간표   이어짐(A) · 경계 값 일치(M)                       Brackets/  Table.ok_sound, jump/gap_sound
-위임 한도     시행령 값이 법률 한도 안                          Caps.lean  all_ok, over_upper, under_lower
-```
-
 ## 9. 그 밖의 수치 검사: equiv·mirror·surcharge·limitation·hours·amend
 
 `klaw-tables all`은 누진 구간표와 함께 다음 분석을 한 번의 스트리밍 패스로 실행하고, 각 결과를 JSONL과 Lean 생성 모듈로 냅니다. 허브 코드에서 확인되는 범위까지만 적습니다. 세부 판정 기준은 `klaw-verify` 저장소의 `klaw-tables` 크레이트가 정본입니다.
@@ -329,5 +317,18 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 | `amend` | 숫자 개정을 분류해 셈 | `amend_impact.jsonl` |
 
 이 파일들은 완성된 산출물의 필수 구성 요소입니다. 하나라도 없거나 JSON 객체 줄로 읽히지 않으면 `klaw-build`는 산출물이 준비된 것으로 보지 않습니다. 건수의 현재값은 해당 실행의 각 JSONL 줄 수로 확인합니다.
+
+## 정리
+
+```text
+수치 읽기: 단위 정규화 (원·일·개월·명·비율), 복합 값 합치기, 관계어 → 구간, 산술식 → 식 나무
+
+수치 불일치   같은 (가족, 주체, 행위, 단위) 구간이 서로소       Q*  disjointQ_sound
+과태료 상한   금액 ≤ 상한 (본문·별표)                         W*  Fine.all_within / P* Fine.over
+기한 모순     차이 제약의 음의 순환 → 승수                      Z*  Farkas.check_sound
+누진 구간표   이어짐(A) · 경계 값 일치(M)                       Brackets/  Table.ok_sound, jump/gap_sound
+위임 한도     시행령 값이 법률 한도 안                          Caps.lean  all_ok, over_upper, under_lower
+비율·기타     결의 비율(Quorum) · 세율 동치(equiv) · 대응(mirror) 등  Quorums.lean 외 JSONL·생성 모듈
+```
 
 공통 원칙은 같습니다. 찾기는 Rust 검사 단계(앞단 검사기)가 하고, 확인은 커널이 하며, "통과하면 성질이 성립한다"는 일반 정리는 한 번만 손으로 증명합니다.

@@ -137,7 +137,7 @@ One crucial caveat: "0 Grade B (unconditional) contradictions" in that snapshot 
 
 ## Repository Map
 
-klaw is split into nine repositories by function; this one is the hub.
+klaw is split into nine repositories by function; `klaw-lean4` is the hub and `klaw-web` hosts the canonical copy of this guide.
 
 ```text
 klaw-lean4/ (hub)
@@ -149,7 +149,7 @@ klaw-lean4/ (hub)
 ├── tests/               Regression tests and hand-written sample statutes
 ├── scripts/             Full check (check.sh), dependency installer (install-deps.sh)
 ├── repos.lock.json      Pinned tag/rev table for the functional binaries
-└── docs/                Technical docs (RIGOR, ROADMAP, REVIEW) and this guide
+└── docs/                Technical docs (RIGOR, ROADMAP, REVIEW; canonical guide lives in klaw-web/docs/guide/)
 ```
 
 | Repository | Role |
@@ -160,7 +160,7 @@ klaw-lean4/ (hub)
 | `klaw-parser` | Korean sentence parser (`ksem-front`, `klaw-knp`, `klaw-kb`) |
 | `klaw-verify` | Citation linking and structural/norm/numeric checks (`klaw-resolve`, `klaw-check`, `klaw-sem`, `klaw-norm`, `klaw-num`, `klaw-tables`, …) |
 | `klaw-store` | As-of statute store and query/serving API |
-| `klaw-web` | Portal UI and public site |
+| `klaw-web` | Portal UI, public site, and canonical user guide (`docs/guide/`) |
 | `klaw-infra` | Private operations/deployment infrastructure |
 | `reports` | Daily report site |
 

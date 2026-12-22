@@ -142,4 +142,4 @@ cargo run --locked --bin klaw-tools -- guide-check
 cargo run --locked --bin klaw-tools -- guide-check --check-pdf
 ```
 
-`--strict`는 신선도 경고까지 실패로 처리할 때만 사용합니다. 각 검사와 기준 커밋 규칙은 `docs/guide/MAINTAINING.md`에 있습니다. 해설서 사본은 `klaw-web` 저장소에도 있어 두 사본이 갈라질 수 있으며, 정합은 #1000에서 추적합니다.
+`--strict`는 신선도 경고까지 실패로 처리할 때만 사용합니다. 각 검사와 기준 커밋 규칙은 `docs/guide/MAINTAINING.md`에 있습니다. 해설서 정본은 `klaw-web` 저장소에서 관리하며 `python3 scripts/check_guide.py`로 구조·색인·기호표를 검증합니다.

@@ -20,14 +20,14 @@ keywords:
 
 ## Who Is This Guide For?
 
-klaw-lean4 (**klaw** for short) is a tool that "compiles" Korean statutory texts much like a computer program, and checks the results with a formal proof checker called **Lean 4**. Most existing documentation in this repository is written for contributors who already know compiler theory, Lean, and Korean statutory conventions.
+klaw-lean4 (**klaw** for short) is a tool that "compiles" Korean statutory texts much like a computer program, and checks the results with a formal proof checker called **Lean 4**. Most technical documentation in the `klaw-lean4` hub repository is written for contributors who already know compiler theory, Lean, and Korean statutory conventions.
 
 This guide is written for everyone else:
 
 - Developers with no legal training who are curious how a machine can find inconsistencies across statutes.
 - Lawyers and public officials who know the law, but find words like "Lean", "proof", and "kernel" unfamiliar.
 - Anyone who wants to know precisely what this project claims—and what it does not claim.
-- New contributors and AI agents starting work in this repository.
+- New contributors and AI agents starting work across the klaw repositories.
 
 This guide makes four promises:
 
@@ -84,7 +84,7 @@ If you are starting from scratch, read Chapters 1 through 6 in order, then pick 
 | `AGENTS.md` | Human & AI contributors | Collaboration rules; Chapter 16 explains why they exist |
 | `pilot/README.md` | Pilot readers | Chapter 14 walks through it |
 
-This repository (`klaw-lean4`) is the hub that owns the Lean kernel and the pipeline driver; collection, sentence parsing, verification, the store, and the portal live in separate repositories (see the repository map in Chapter 1). The guide centers on the hub and names which repository's binary runs each stage.
+The `klaw-lean4` hub repository owns the Lean kernel and the pipeline driver; collection, sentence parsing, verification, the store, and the portal live in separate repositories (see the repository map in Chapter 1). The guide centers on the hub and names which repository's binary runs each stage.
 
 If this guide ever disagrees with the technical docs or source code, **the technical docs and code win**. See `docs/guide/MAINTAINING.md` for how to update chapters.
 

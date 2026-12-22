@@ -27,7 +27,7 @@ keywords:
 
 # 생성되는 Lean 코드 읽는 법
 
-`klaw-build all --raw … --out <출력>`(17장)을 실행하면 `<출력>/lean/` 아래에 완전한 Lean 4 프로젝트가 만들어집니다. 이 장은 그 폴더 안에 무엇이 들어 있고, 생성된 정리 이름을 어떻게 읽는지 설명합니다. 생성기는 이 저장소의 `crates/klaw-emit`이고, 수치·표 단계 모듈은 분할 저장소의 단계 바이너리(`klaw-tables`, `klaw-num` 등, `repos.lock.json`에 고정)가 더합니다.
+`klaw-build all --raw … --out <출력>`(17장)을 실행하면 `<출력>/lean/` 아래에 완전한 Lean 4 프로젝트가 만들어집니다. 이 장은 그 폴더 안에 무엇이 들어 있고, 생성된 정리 이름을 어떻게 읽는지 설명합니다. 생성기는 허브(`klaw-lean4`) 저장소의 `crates/klaw-emit`이고, 수치·표 단계 모듈은 분할 저장소의 단계 바이너리(`klaw-tables`, `klaw-num` 등, `repos.lock.json`에 고정)가 더합니다.
 
 ## 1. 생성 프로젝트의 폴더 구조
 

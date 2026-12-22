@@ -29,7 +29,7 @@ keywords:
 
 ## 1. Generated Project Layout
 
-Running `klaw-build all --raw … --out <out>` (Chapter 17) produces a complete Lean 4 project under `<out>/lean/`. The generator is `crates/klaw-emit` in this repository; numeric/table stage modules are added by stage binaries from the split repositories (`klaw-tables`, `klaw-num`, …), pinned in `repos.lock.json`:
+Running `klaw-build all --raw … --out <out>` (Chapter 17) produces a complete Lean 4 project under `<out>/lean/`. The generator is `crates/klaw-emit` in the `klaw-lean4` hub repository; numeric/table stage modules are added by stage binaries from the split repositories (`klaw-tables`, `klaw-num`, …), pinned in `repos.lock.json`:
 
 - **`lakefile.toml`, `lean-toolchain`, `lake-manifest.json`**: deterministic Lake configuration and manifest written with `write_if_changed` so `lake build` skips manifest initialization per shard.
 - **`KLawC.lean`** (project root): root module importing `Core`, `Theories`, and every shard. There is no whole-project `Audit.lean`; each shard runs `#audit_axioms` itself.

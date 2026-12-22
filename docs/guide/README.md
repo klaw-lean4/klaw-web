@@ -4,11 +4,11 @@
 
 This directory holds **human-oriented documentation for readers with no background in law, logic, or Lean**. It is kept apart from the contributor-facing technical documents. Every chapter exists in Korean (`ko/`) and English (`en/`): Korean (`ko/`) is the **full narrative edition**, while English (`en/`) is a **concise abridged companion edition** covering the same pipeline invariants, theorems, CLI commands, and 1:1 glossary/workflow reference.
 
-- **판본 구성 / Edition Scope**: 한국어판(`ko/`)은 비전공자용 예시·배경까지 풀어 쓴 **전체 상세 해설판**이고, 영어판(`en/`)은 같은 장 번호와 기술 사실·명령·정리를 압축해 대응시킨 **핵심 요약(축약) 대조판**입니다(16장 협업 규칙·90장 용어집·91장 FAQ는 1:1 대칭판). 장별 언어 갱신일·기준 커밋·절(`##`) 수는 아래 **언어별 갱신일·분량 대조표**에서 투명하게 분리해 표시합니다.
+- **판본 구성 / Edition Scope**: 한국어판(`ko/`)은 비전공자용 예시·배경까지 풀어 쓴 **전체 상세 해설판**이고, 영어판(`en/`)은 같은 장 번호와 기술 사실·명령·정리를 압축해 대응시킨 **핵심 요약(축약) 대조판**입니다(`90장 용어집`은 4절·74항 1:1 대칭판이며, `00장`·`01장`·`17장`도 절 수가 동일합니다). 장별 언어 갱신일·기준 커밋·절(`##`) 수는 아래 **언어별 갱신일·분량 대조표**에서 투명하게 분리해 표시합니다.
 
 ## 읽는 법 / How to read
 
-- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `klaw-tools guide-build`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상). 허브(`klaw-lean4`) 저장소에는 해설서 PDF를 빌드하는 CI 워크플로가 없어 그쪽에서는 `cargo run --locked --bin klaw-tools -- guide-build`로 만들며, 두 저장소의 해설서 사본 정합은 #1000에서 추적합니다.
+- **PDF로 읽기 / Read as PDF**: CI 워크플로(`guide-pdf`)가 `klaw-guide-ko.pdf`·`klaw-guide-en.pdf`를 GitHub Actions 산출물로 빌드합니다. 로컬에서 직접 만들려면 `klaw-tools guide-build`를 실행합니다(`docs/guide/pdf/`는 `.gitignore` 대상). 해설서 정본과 PDF 자동 빌드 CI(`guide-pdf`)는 `klaw-web` 저장소에 있으며, 허브(`klaw-lean4`) 도구를 함께 쓸 때는 `klaw-tools guide-build --root <klaw-web>` 형태로도 로컬 빌드할 수 있습니다.
 - **GitHub에서 읽기 / Read on GitHub**: 아래 차례의 링크를 누릅니다. / Follow the links in the table below.
 - 처음이라면 1~6장을 순서대로 읽고, 나머지는 궁금한 장만 골라 읽어도 됩니다. 모르는 낱말은 [용어집](ko/90-glossary.md)에 있습니다.
 - New readers: chapters 1–6 in order, then pick what interests you. Unknown terms are in the [glossary](en/90-glossary.md).
@@ -92,7 +92,7 @@ klaw-tools guide-check --affected   # 내 변경 때문에 다시 봐야 할 장
 klaw-tools guide-check --write      # 머리말에서 index.json·차례 다시 만들기
 klaw-tools guide-check --strict     # 형식·색인·신선도 검사
 klaw-tools guide-build              # 로컬에서 PDF 직접 만들기 (선택, CI가 자동 빌드)
-# 허브(klaw-lean4)에서는 cargo run --locked --bin klaw-tools -- <명령> 형태를 씁니다
+# 허브(klaw-lean4)에서는 cargo run --locked --bin klaw-tools -- <명령> --root <klaw-web> 형태를 씁니다
 ```
 
-In short: when you change a source file listed in a chapter's front matter, update that chapter (both languages), bump `updated` and `basis_commit`, add a line to `CHANGELOG.md`, then regenerate the index and PDFs. A guide copy also lives in the `klaw-web` repository; keeping the two copies in sync is tracked in #1000.
+In short: when you change a source file listed in a chapter's front matter, update that chapter (both languages), bump `updated` and `basis_commit`, add a line to `CHANGELOG.md`, then regenerate the index and PDFs. `klaw-web` is the canonical home of this guide.

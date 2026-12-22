@@ -101,7 +101,7 @@ keywords:
 | 명사구 층 충돌 연결 | 소유 저장소 기준 | 명사구 층(`crates/klaw-knp`)은 `klaw-parser` 저장소가 소유합니다. 충돌 판정 연결 여부는 그 저장소와 `docs/ROADMAP.md`에서 확인합니다 |
 | 수치 한정어 쌍 | 조건 대기 | `Restrict.window_unavoidable` 정리는 있으나 시간·금액이 규범 IR 칸으로 올라가야 해당 쌍이 생김 |
 
-저장소는 기능별로 나뉘어 있습니다. 허브(이 저장소, Lean 커널·생성기·오케스트레이터), `klaw-spec`(불변 명세·거버넌스), `klaw-ingest`(수집·XML), `klaw-parser`(문장 파서), `klaw-verify`(검증 엔진), `klaw-store`(스토어·서빙), `klaw-web`(포털·사이트), `klaw-infra`(비공개 운영), `reports`(일일 보고서)의 9개입니다. 해설서 사본이 허브와 `klaw-web` 양쪽에 있어 갈라질 수 있으며, 그 정합은 #1000에서 추적합니다.
+저장소는 기능별로 나뉘어 있습니다. 허브(`klaw-lean4`, Lean 커널·생성기·오케스트레이터), `klaw-spec`(불변 명세·거버넌스), `klaw-ingest`(수집·XML), `klaw-parser`(문장 파서), `klaw-verify`(검증 엔진), `klaw-store`(스토어·서빙), `klaw-web`(포털·사이트·해설서 정본), `klaw-infra`(비공개 운영), `reports`(일일 보고서)의 9개입니다. 해설서 정본은 `klaw-web`에서 단일 관리합니다.
 
 ## 8. 전체 검사 체계 (`scripts/check.sh`와 감사)
 

@@ -36,7 +36,7 @@ klaw는 법령 묶음을 **하나의 큰 프로그램**처럼 다룹니다(`docs
 | 위임 ("대통령령으로 정한다") | 외부 함수 선언 | 위임 미이행 후보, 위임 사슬 |
 | 삭제된 조문 | 죽은 정의 | 삭제 조문 인용 |
 
-이 분석 알고리즘들의 구현은 지금 허브 저장소에 없습니다. `crates/klaw-check`, `crates/ksem-front`, `crates/klaw-norm` 같은 크레이트의 표준 컴파일러 알고리즘은 소유 저장소에 있고, 크레이트별 단위 시험(`cargo test --locked`)이 작은 입력으로 각각을 검증합니다. 문장 파싱·렉서·문법은 `klaw-parser`, 인용 연결·규범·수치 검사는 `klaw-verify` 저장소가 소유하고, 허브는 `repos.lock.json`으로 단계 바이너리 버전을 고정해 가져옵니다. 커널 쪽 인증서(`GraphCheck.lean`, `Farkas.lean`, `EarleyCert.lean`)만 이 저장소 `lean/KLawC/`에 있습니다. 이 장은 `docs/RIGOR.md` 11절의 기법들을 어려운 이름 뒤에 숨기지 않고 하나씩 풀어 설명합니다. 상태 표기(적용/구현)는 `docs/RIGOR.md` 11절 기준이며, 소유 저장소의 현재 상태와 다를 수 있습니다.
+이 분석 알고리즘들의 구현은 지금 허브 저장소에 없습니다. `crates/klaw-check`, `crates/ksem-front`, `crates/klaw-norm` 같은 크레이트의 표준 컴파일러 알고리즘은 소유 저장소에 있고, 크레이트별 단위 시험(`cargo test --locked`)이 작은 입력으로 각각을 검증합니다. 문장 파싱·렉서·문법은 `klaw-parser`, 인용 연결·규범·수치 검사는 `klaw-verify` 저장소가 소유하고, 허브는 `repos.lock.json`으로 단계 바이너리 버전을 고정해 가져옵니다. 커널 쪽 인증서(`GraphCheck.lean`, `Farkas.lean`, `EarleyCert.lean`)만 허브(`klaw-lean4`) 저장소의 `lean/KLawC/`에 있습니다. 이 장은 `docs/RIGOR.md` 11절의 기법들을 어려운 이름 뒤에 숨기지 않고 하나씩 풀어 설명합니다. 상태 표기(적용/구현)는 `docs/RIGOR.md` 11절 기준이며, 소유 저장소의 현재 상태와 다를 수 있습니다.
 
 ## 1. 어휘와 문법 검사 기법
 

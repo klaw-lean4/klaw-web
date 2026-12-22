@@ -48,7 +48,7 @@ On the 2026-12-09 baseline of 4,506 statutes/decrees/rules (`docs/RIGOR.md` §12
 - **Unlinked or paused items**: `DutyClash.lean` (theorem proved, no act-mutex extractor yet); the noun-phrase layer (`klaw-knp`, now in `klaw-parser`) was measurement-only as of 2026-12-19; administrative-rule/ordinance reloading and portal reflection are paused until after the refactoring (2026-12-19 decision), so some ranges may not appear in the portal.
 - **Precedents**: as of 2026-12-19, 176,287 precedents have been collected and loaded into the store (`klaw-store`) and are browsable in the portal's precedent review (`klaw-web`). Precedents are never inserted as axioms, and no judgment about case-law formation is made.
 
-The project is split across 9 repositories: this hub (Lean kernel, generator, orchestrator), `klaw-spec` (immutable spec/governance), `klaw-ingest` (collection/XML), `klaw-parser` (sentence parser), `klaw-verify` (verification engine), `klaw-store` (store/serving), `klaw-web` (portal/site), `klaw-infra` (private operations), and `reports` (daily reports). Guide copies exist in both the hub and `klaw-web` and can diverge; that consistency is tracked in #1000.
+The project is split across 9 repositories: the `klaw-lean4` hub (Lean kernel, generator, orchestrator), `klaw-spec` (immutable spec/governance), `klaw-ingest` (collection/XML), `klaw-parser` (sentence parser), `klaw-verify` (verification engine), `klaw-store` (store/serving), `klaw-web` (portal/site and canonical guide), `klaw-infra` (private operations), and `reports` (daily reports). `klaw-web` is the canonical home of this guide.
 
 ## 4. `scripts/check.sh` Safety Net
 

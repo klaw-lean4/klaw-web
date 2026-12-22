@@ -396,7 +396,7 @@ Bool 계산과 "모든/어떤 읽기" 명제 사이의 다리를 한 번만 증�
 | `Surcharge.lean` | 과징금 산정 단계(기본 단계 + 가중 단계 목록 + 자르는 문장)의 합성이 법정 상한 안에 드는지 | `path_bound`, `stages_within`, `clamp_within`, `Wit.exceeds` |
 | `Limitation.lean` | 공소시효 표(형 종류·장기 → 기간). 수식 분포(`dist`)는 읽기로 남기고, 장기를 경계에서 잘라 유한하게 만듦 | `periods_clip`, `spec_clip`, `forall_of_all` |
 
-생성 모듈로는 각각 `Mirrors.lean`, `Quorums.lean`, `HoursChecks.lean`, `Surcharges.lean`, `Limitations.lean` 같은 루트 모듈이 대응합니다(12장). `Equiv`의 생성 쪽 이름은 이 저장소 코드만으로는 확정하지 않았습니다.
+생성 모듈로는 각각 `Mirrors.lean`, `Quorums.lean`, `HoursChecks.lean`, `Surcharges.lean`, `Limitations.lean` 같은 루트 모듈이 대응합니다(12장). `Equiv`의 생성 쪽 이름은 허브(`klaw-lean4`) 코드만으로는 확정하지 않았습니다.
 
 ## 새로 더해진 Theories 모듈
 

@@ -132,4 +132,4 @@ cargo run --locked --bin klaw-tools -- guide-check               # format/pair/i
 cargo run --locked --bin klaw-tools -- guide-check --check-pdf   # PDF source-hash check
 ```
 
-Use `--strict` only when freshness warnings should fail the check; see `docs/guide/MAINTAINING.md`. A guide copy also lives in `klaw-web` and can diverge; consistency is tracked in #1000.
+Use `--strict` only when freshness warnings should fail the check; see `docs/guide/MAINTAINING.md`. `klaw-web` is the canonical home of this guide, verified by `python3 scripts/check_guide.py`.

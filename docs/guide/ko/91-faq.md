@@ -55,7 +55,7 @@ C 등급은 "원문과 대조해 검토해 볼 후보"이지 확정된 오류가
 
 ## Q7. 왜 저장소가 9개로 나뉘어 있나요?
 
-단계마다 소유와 변경 속도가 다르기 때문입니다. 허브(이 저장소)는 Lean 커널·생성기·오케스트레이터를, `klaw-spec`은 불변 명세와 거버넌스 도구를, `klaw-ingest`는 수집·XML을, `klaw-parser`는 문장 파서를, `klaw-verify`는 검증 엔진을, `klaw-store`는 스토어·서빙을, `klaw-web`은 포털·사이트를, `klaw-infra`는 비공개 운영을, `reports`는 일일 보고서를 맡습니다. 저장소 사이는 `klaw-spec`의 스키마·골든 벡터 계약으로 연결하고, 허브는 `repos.lock.json`에 단계 바이너리의 태그·리비전을 고정합니다. 변경은 소유 저장소에 PR로 보냅니다.
+단계마다 소유와 변경 속도가 다르기 때문입니다. 허브(`klaw-lean4`)는 Lean 커널·생성기·오케스트레이터를, `klaw-spec`은 불변 명세와 거버넌스 도구를, `klaw-ingest`는 수집·XML을, `klaw-parser`는 문장 파서를, `klaw-verify`는 검증 엔진을, `klaw-store`는 스토어·서빙을, `klaw-web`은 포털·사이트와 해설서 정본을, `klaw-infra`는 비공개 운영을, `reports`는 일일 보고서를 맡습니다. 저장소 사이는 `klaw-spec`의 스키마·골든 벡터 계약으로 연결하고, 허브는 `repos.lock.json`에 단계 바이너리의 태그·리비전을 고정합니다. 변경은 소유 저장소에 PR로 보냅니다.
 
 ## Q8. `readings_truncated`가 붙었다는 것은 무슨 뜻인가요?
 
@@ -67,4 +67,4 @@ C 등급은 "원문과 대조해 검토해 볼 후보"이지 확정된 오류가
 
 ## Q10. 코드가 바뀌면 이 해설서도 자동으로 바뀌나요?
 
-본문이 자동으로 바뀌지는 않지만, **어느 장을 다시 읽을지는 자동으로 찾을 수 있습니다.** `cargo run --locked --bin klaw-tools -- guide-check --affected`(`klaw-tools guide-check --affected`)는 지정한 기준(기본값 `origin/develop`) 이후 바뀐 소스와 장 머리말의 `sources`를 대조합니다. 별도로 기본 검사는 `basis_commit` 이후 설명 대상 소스의 변경을 신선도 경고로 냅니다. 장을 갱신한 뒤 `--write`로 색인·차례를 만들고 PDF를 다시 빌드합니다. 기본 검사는 형식·짝·색인 오류만 실패로 처리하고, `--check-pdf`는 PDF 원문 해시를 확인합니다. `--strict`는 신선도 경고까지 실패로 만들 때 사용합니다(`docs/guide/MAINTAINING.md`). 해설서 사본은 `klaw-web`에도 있어 갈라질 수 있으며 #1000에서 추적합니다.
+본문이 자동으로 바뀌지는 않지만, **어느 장을 다시 읽을지는 자동으로 찾을 수 있습니다.** `cargo run --locked --bin klaw-tools -- guide-check --affected`(`klaw-tools guide-check --affected`)는 지정한 기준(기본값 `origin/develop`) 이후 바뀐 소스와 장 머리말의 `sources`를 대조합니다. 별도로 기본 검사는 `basis_commit` 이후 설명 대상 소스의 변경을 신선도 경고로 냅니다. 장을 갱신한 뒤 `--write`로 색인·차례를 만들고 PDF를 다시 빌드합니다. 기본 검사는 형식·짝·색인 오류만 실패로 처리하고, `--check-pdf`는 PDF 원문 해시를 확인합니다. `--strict`는 신선도 경고까지 실패로 만들 때 사용합니다(`docs/guide/MAINTAINING.md`). 해설서 정본은 `klaw-web`에서 관리하며 `python3 scripts/check_guide.py`가 구조·색인·기호표를 함께 검증합니다.

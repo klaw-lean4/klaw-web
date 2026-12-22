@@ -27,7 +27,7 @@ keywords:
 
 # Contributing and Workflow
 
-The project is split across 9 repositories: this hub (Lean kernel, generator, orchestrator), `klaw-spec` (immutable spec/governance), `klaw-ingest` (collection/XML), `klaw-parser` (sentence parser), `klaw-verify` (verification engine), `klaw-store` (store/serving), `klaw-web` (portal/site), `klaw-infra` (private operations), and `reports` (daily reports). Stage binaries are pinned by tag/revision in `repos.lock.json`, and changes go as PRs to the repository that owns the code.
+The project is split across 9 repositories: the `klaw-lean4` hub (Lean kernel, generator, orchestrator), `klaw-spec` (immutable spec/governance), `klaw-ingest` (collection/XML), `klaw-parser` (sentence parser), `klaw-verify` (verification engine), `klaw-store` (store/serving), `klaw-web` (portal/site and canonical guide), `klaw-infra` (private operations), and `reports` (daily reports). Stage binaries are pinned by tag/revision in `repos.lock.json`, and changes go as PRs to the repository that owns the code.
 
 Humans and AI agents read different entry points. Humans read `CONTRIBUTING.md`; agents read `AGENTS.md` plus the procedure manuals in `docs/agents/`. Where documents disagree, `AGENTS.md` is the top-level norm—for example, `CONTRIBUTING.md` still describes auto-merge and an `opaque` exception, but current `AGENTS.md` and the actual `scripts/check.sh` do neither (Section 4 below, Chapter 11).
 

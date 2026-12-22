@@ -151,7 +151,7 @@ klaw의 설계는 다섯 가지 원칙 위에 서 있습니다(`AGENTS.md`, `doc
 
 ## 저장소 지도
 
-klaw는 기능별 저장소 9개로 나뉘어 있습니다. 이 저장소는 그중 허브입니다.
+klaw는 기능별 저장소 9개로 나뉘어 있으며, `klaw-lean4`가 그중 허브이고 이 해설서 정본은 `klaw-web`에 있습니다.
 
 ```text
 klaw-lean4/ (허브)
@@ -163,7 +163,7 @@ klaw-lean4/ (허브)
 ├── tests/               회귀 테스트, 게이트·실행기 변이 시험, 손으로 쓴 가짜 법령 견본 (samples/)
 ├── scripts/             전체 검사(check.sh), 게이트(lake_gate.sh), 의존 바이너리 설치(install-deps.sh), 실행 보조 도구
 ├── repos.lock.json      기능 바이너리를 가져올 저장소·태그·rev 고정표
-└── docs/                기술 문서(RIGOR, ROADMAP, REVIEW)와 이 해설서(guide/, klaw-web 동기화)
+└── docs/                기술 문서 (RIGOR, ROADMAP, REVIEW; 해설서 정본은 klaw-web/docs/guide/)
 ```
 
 | 저장소 | 맡은 일 |
@@ -174,7 +174,7 @@ klaw-lean4/ (허브)
 | `klaw-parser` | 한국어 문장 파서(`ksem-front`, `klaw-knp`, `klaw-kb`) |
 | `klaw-verify` | 인용 연결·구조/규범/수치 검사(`klaw-resolve`, `klaw-check`, `klaw-sem`, `klaw-norm`, `klaw-num`, `klaw-tables` 등) |
 | `klaw-store` | 시점별 법령 스토어와 조회·서빙 API |
-| `klaw-web` | 포털 UI와 공개 사이트 |
+| `klaw-web` | 포털 UI, 공개 사이트, 해설서 정본(`docs/guide/`) |
 | `klaw-infra` | 비공개 운영·배포 인프라 |
 | `reports` | 일일 보고서 사이트 |
 

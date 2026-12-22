@@ -27,7 +27,7 @@ keywords:
 
 # 기여와 협업 규칙
 
-klaw는 기능별 9개 저장소로 나뉘어 있습니다. 허브(이 저장소, Lean 커널·생성기·오케스트레이터), `klaw-spec`(불변 명세·거버넌스), `klaw-ingest`(수집·XML), `klaw-parser`(문장 파서), `klaw-verify`(검증 엔진), `klaw-store`(스토어·서빙), `klaw-web`(포털·사이트), `klaw-infra`(비공개 운영), `reports`(일일 보고서)입니다. 단계 바이너리는 `repos.lock.json`에 태그·리비전으로 고정해 가져옵니다. 변경은 그 코드를 소유한 저장소에 PR로 보냅니다.
+klaw는 기능별 9개 저장소로 나뉘어 있습니다. 허브(`klaw-lean4`, Lean 커널·생성기·오케스트레이터), `klaw-spec`(불변 명세·거버넌스), `klaw-ingest`(수집·XML), `klaw-parser`(문장 파서), `klaw-verify`(검증 엔진), `klaw-store`(스토어·서빙), `klaw-web`(포털·사이트·해설서 정본), `klaw-infra`(비공개 운영), `reports`(일일 보고서)입니다. 단계 바이너리는 `repos.lock.json`에 태그·리비전으로 고정해 가져옵니다. 변경은 그 코드를 소유한 저장소에 PR로 보냅니다.
 
 사람 기여자와 여러 AI 에이전트가 함께 작업하므로 협업 규칙이 구체적이고, 읽는 사람에 따라 입구가 다릅니다. 사람은 `CONTRIBUTING.md`를, 에이전트는 `AGENTS.md`와 절차서 `docs/agents/`를 읽습니다. 문서끼리 어긋나는 곳에서는 `AGENTS.md`가 최상위 규범입니다. 예를 들어 `CONTRIBUTING.md`에는 아직 자동 머지와 `opaque` 예외 서술이 남아 있지만, 현행 `AGENTS.md`와 실제 `scripts/check.sh`는 그렇지 않습니다(아래 5절, 11장).
 

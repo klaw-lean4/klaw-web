@@ -36,7 +36,7 @@ klaw treats a corpus of statutes like a **large program** (`docs/RIGOR.md` §§6
 | Delegation ("prescribed by Decree") | External function declaration | Unreceived delegations, dominator chains |
 | Deleted article | Dead definition | Use of dead definition (`deletedArticle`) |
 
-The implementations do not live in this hub repository anymore: sentence parsing/lexer/grammar belong to `klaw-parser`, citation linking and norm/numeric checks to `klaw-verify`, and the hub pins stage binaries in `repos.lock.json`. Only the kernel-side certificates (`GraphCheck.lean`, `Farkas.lean`, `EarleyCert.lean`) are here under `lean/KLawC/`. Status labels (applied/implemented) follow `docs/RIGOR.md` §11 and may lag the owning repositories. The algorithms are unit-tested via `cargo test --locked` in their owning repositories.
+The implementations do not live in the `klaw-lean4` hub repository anymore: sentence parsing/lexer/grammar belong to `klaw-parser`, citation linking and norm/numeric checks to `klaw-verify`, and the hub pins stage binaries in `repos.lock.json`. Only the kernel-side certificates (`GraphCheck.lean`, `Farkas.lean`, `EarleyCert.lean`) live in `klaw-lean4` under `lean/KLawC/`. Status labels (applied/implemented) follow `docs/RIGOR.md` §11 and may lag the owning repositories. The algorithms are unit-tested via `cargo test --locked` in their owning repositories.
 
 ## 1. Lexing, Grammar, and Graph Algorithms
 
