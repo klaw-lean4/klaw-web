@@ -3,19 +3,13 @@ id: sentence-layer
 order: 8
 lang: en
 title: How Sentences Are Read
-summary: How crates/ksem-front, crates/ksem-earley, and crates/klaw-knp turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-19
+summary: How the Rust sentence layer (ksem-front and ksem-earley in klaw-parser, klaw-knp with libkiwi 0.25.0, KB second retry, GPU worker) turns Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
+updated: 2026-12-20
 basis_commit: d2866da6823b
 sources:
-  - crates/ksem-front/src/lib.rs
-  - crates/ksem-earley/src/lib.rs
-  - crates/klaw-knp/src/lib.rs
-  - crates/ksem-front/src/knorm.rs
-  - crates/ksem-front/norm_rules.json
+  - crates/klaw-build/src/main.rs
   - crates/klaw-tools/src/propose_norm_rules.rs
-  - crates/klaw-norm/src/main.rs
-  - crates/klaw-rec/src/lib.rs
-  - crates/klaw-xml/src/lib.rs
+  - repos.lock.json
   - tests/sentences.txt
 keywords:
   - sentence layer
@@ -30,7 +24,7 @@ keywords:
 
 # How Sentences Are Read
 
-To check normative conflicts or numeric caps, klaw must read sentence structure. `crates/ksem-front`, `crates/ksem-earley`, and `crates/klaw-knp` do this deterministically with zero runtime LLMs, and count every unparsed sentence as a **formalization failure**.
+To check normative conflicts or numeric caps, klaw must read sentence structure. This layer is Rust: the front end (cleaning, splitting, lexing, tagging, grammar, IR) is `ksem-front` in the `klaw-parser` repository, the Earley/SPPF parser is `ksem-earley` in the same repository, the noun-phrase layer is `klaw-knp`, and knowledge-base term rules are `klaw-kb`. The stages that run the sentence layer and feed norm checks (`klaw-sem`, `klaw-rec`, `klaw-norm`) live in `klaw-verify`. The hub's `klaw-build` invokes these executables and does not run Python. Everything is deterministic with zero runtime LLMs, and every unparsed sentence counts as a **formalization failure**.
 
 ## 1. Preprocessing (`clean`, `split`, `lex_refs`)
 
@@ -48,7 +42,7 @@ Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` �
 
 ### Rule table for sentences that failed to parse
 
-`crates/ksem-front/norm_rules.json` is a data table used only when a sentence the grammar could not read is tried **a second time** (`crates/ksem-front/src/knorm.rs`, #273). Sentences that already parse never reach it, so their IR does not change.
+`norm_rules.json` (in `ksem-front`, `klaw-parser`) is a data table used only when a sentence the grammar could not read is tried **a second time** (`ksem-front`'s `knorm`, #273). Sentences that already parse never reach it, so their IR does not change.
 
 | Field | What it does | Example |
 |---|---|---|
@@ -59,7 +53,7 @@ A sentence read this way records the rules it used in `norm`, and each rule reco
 
 Spacing rules for `…외에` apply to every tail form (particles such as `는`·`도`·`만`·`까지`·`라도`·`조차` after `외에`·`이외에`, as well as adnominal `외의`·`이외의`) of each stem in the table; `외에` after a stem that is not in the table is left alone. Rules with an empty `find`, with `find` equal to `to`, or with leading/trailing whitespace, and nouns containing whitespace or commas, are dropped at load time.
 
-`klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). `propose` derives candidates from the word frequencies of sentences that already parse; the LLM options (`--model`, `--jobs`, …) are rejected rather than ignored. A person's candidates go through the same gate with `--proposals`. The gate records accepted/rejected, the reason and the gain in `verdict.jsonl`, and `--accept` appends the accepted candidates to `crates/ksem-front/norm_rules.json`. The build reads only the accepted table.
+`klaw-tools propose-norm-rules` collects candidates (`propose`) and filters them (`gate`). `propose` derives candidates from the word frequencies of sentences that already parse; the LLM options (`--model`, `--jobs`, …) are rejected rather than ignored. A person's candidates go through the same gate with `--proposals`. The gate records accepted/rejected, the reason and the gain in `verdict.jsonl`, and `--accept` appends the accepted candidates to `norm_rules.json` (in `ksem-front`). The build reads only the accepted table.
 
 For spacing rules, code (`knorm.basis`) determines which article the rule follows and stores it in `basis`. A rule with no matching article, or one that contradicts an article, is rejected. The sources are the [Hangeul orthography](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001) (a Ministry of Culture notice, published by the National Institute of Korean Language) and the Ministry of Government Legislation's [drafting standard for statutes](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd).
 
@@ -72,12 +66,14 @@ For spacing rules, code (`knorm.basis`) determines which article the rule follow
 | Drafting standard | `기간내에` → `기간 내에`, `아니된다` → `아니 된다` | `국내에`, `시행전후`, `개인전을` |
 | Art. 2 (words) | `발간요령` → `발간 요령`, `허가하 여` → `허가하여` | `경정청구하여야` → `경정 청구하여야` |
 
+Knowledge-base (KB) term rules follow the same principle. `klaw-kb` in `klaw-parser` turns collected terms into a static rule table applied only on the **second retry** of a sentence that failed the first pass. Only synonyms are substituted automatically, and the IR of a sentence that already parses does not change.
+
 ## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
 
-- **`GRAMMAR`**: a context-free grammar checked on every `check.sh` run by `analysis.grammar_lint` (zero unproductive, unreachable, or undefined symbols).
+- **`GRAMMAR`**: a context-free grammar checked on every `check.sh` run by `grammar_lint` (zero unproductive, unreachable, or undefined symbols).
 - **Earley + SPPF**: parses the word lattice without discarding ambiguity, storing all parse trees compactly in a binarized Shared Packed Parse Forest (SPPF). No semantic actions run during parsing.
 - **S-attributed evaluation (`evaluate`)**: every grammar rule has a synthesized attribute function (`sem`). Bottom-up evaluation computes a set of IRs per node, keeping up to **`K = 12`** minimum-cost entries. Parses with equal minimum cost and **distinct IRs** are kept as separate **readings**; if distinct readings exceed `K`, `readings_truncated` is recorded.
-- **Native Rust execution**: `crates/ksem-earley` and `crates/ksem-front` run Earley/SPPF/evaluation deterministically in native Rust, verified by `cargo test --locked` and `tests/sentences.txt`.
+- **Rust parser and GPU worker**: `ksem-earley` and `ksem-front` (in `klaw-parser`) run Earley/SPPF/evaluation deterministically in native Rust, verified by `cargo test --locked`; no Python path is assumed. Heavy sentence-layer and norm-check stages can be handed to a GPU worker: `klaw-build` passes the `--gpu` mode (`off`, `local`, `cuda`, `rocm`, `wgpu`, `remote`, `auto`) to the substages and surfaces it when the GPU is off or the worker is unavailable. GPU and non-GPU runs must agree under parity checks; an environment without a GPU is not counted as a silent pass.
 
 ## 4. Formalization Failures and Measurements
 
@@ -85,14 +81,16 @@ Every unit either becomes IR or is logged in `coverage.json` with a reason: `unk
 
 Quality is measured—not assumed—via:
 
-- `coverage.json` (98.4% on the 4,506-statute 2026-12-09 baseline; `96.78%`, `2,595,333 / 2,681,591` on the 29,512-statute corpus in the 2026-12-09 snapshot / 2026-12-12 re-analysis)
-- `klaw-tools ir-metrics` granularity (slot capture rates: subject 80.9%, act 92.5%, object 68.2%, condition 98.8% on 304,251 norms in 4,506 statutes)
-- `klaw-tools ir-metrics` fidelity (surface match of modality, negation, subject, numbers)
-- `klaw-tools ir-metrics` IR roundtrip (IR → canonical sentence → re-parse yields matching IR; 82.9% reported in issue #62)
+- `coverage.json` (IR rates and failure reasons for that run; 98.4% on the 4,506-statute 2026-12-09 baseline and `96.78%`, `2,595,333 / 2,681,591`, on the 29,512-statute corpus in the 2026-12-09 snapshot / 2026-12-12 re-analysis)
+- `klaw-tools ir-metrics` granularity measurement (whether subject, act, object, condition, period, and amount slots are captured structurally; slot capture rates subject 80.9%, act 92.5%, object 68.2%, condition 98.8% on 304,251 norms in 4,506 statutes)
+- `klaw-tools ir-metrics` fidelity measurement (surface match of modality, negation, subject, numbers)
+- `klaw-tools ir-metrics` IR round-trip measurement (IR → canonical sentence → re-parse yields matching IR; 82.9% reported in issue #62)
 
-## 5. Noun-Phrase Layer (`crates/klaw-knp`) and Cross-Sentence Passes
+These rates move with the corpus and the rule tables, so they are not fixed in this chapter. Read current values from that run's `coverage.json` and measurement output; when citing a past figure, give its measurement date and corpus.
 
-- **`crates/klaw-knp`**: re-parses subject/object noun phrases using **Kiwi (`libkiwi` `0.25.x`)** morphemes and a CYK noun-phrase grammar, preserving scope ambiguities ("A and B's representative") as readings. Parsed 86.3% of subjects and 83.5% of objects (95.8% head agreement across readings).
+## 5. Noun-Phrase Layer (`klaw-knp`) and Cross-Sentence Passes
+
+- **`klaw-knp`**: re-parses subject/object noun phrases using morphemes from dynamically loaded **libkiwi 0.25.0** and a CYK noun-phrase grammar, preserving scope ambiguities ("A and B's representative") as readings. The library and model are supplied by the environment; when they are absent, that fact is surfaced and the build runs without the noun-phrase layer. Parse and head-agreement rates are read from that run's `coverage.json`, not fixed here.
 - **Anaphora (`resolve_anaphora`)**: resolves "in such cases" (`이 경우`) and "such term" (`그 임기`) within the same article/paragraph only; leaves unresolved cases untouched.
 - **Item folding (`fold_items`)**: expands "any of the following subparagraphs" into per-subparagraph norms (up to `MAX_FOLD`).
 - ***Junyong* substitution (`propagate_junyong`)**: copies norms from a referenced article to the caller site with `"A" → "B"` substitutions, one hop deep, skipping cycles.

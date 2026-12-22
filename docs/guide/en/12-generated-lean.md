@@ -3,17 +3,19 @@ id: generated-lean
 order: 12
 lang: en
 title: Reading Generated Lean Code
-summary: Layout of the generated <out>/lean/KLawC/ project—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
-updated: 2026-12-19
+summary: Layout of the generated <out>/lean/ project and its root module—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes and W/P attribution, stage root modules (Brackets, Caps), 400-module Shards (S000…) with per-shard #audit_axioms, and check_symbols.json.
+updated: 2026-12-20
 basis_commit: d2866da6823b
 sources:
   - crates/klaw-build/src/main.rs
   - crates/klaw-emit/src/lib.rs
+  - crates/klaw-emit/src/checks.rs
   - crates/klaw-norm/src/main.rs
   - crates/klaw-tables/src/ktax.rs
   - crates/klaw-num/src/kcap.rs
   - lean/KLawC/AuditCmd.lean
   - tests/samples/sample_checks/README.md
+  - repos.lock.json
 keywords:
   - generated code
   - buckets
@@ -27,12 +29,16 @@ keywords:
 
 ## 1. Generated Project Layout
 
-Running `klaw-build all --raw … --out <out>` produces a complete Lean 4 project under `<out>/lean/KLawC/`:
+Running `klaw-build all --raw … --out <out>` (Chapter 17) produces a complete Lean 4 project under `<out>/lean/`. The generator is `crates/klaw-emit` in this repository; numeric/table stage modules are added by stage binaries from the split repositories (`klaw-tables`, `klaw-num`, …), pinned in `repos.lock.json`:
 
 - **`lakefile.toml`, `lean-toolchain`, `lake-manifest.json`**: deterministic Lake configuration and manifest written with `write_if_changed` so `lake build` skips manifest initialization per shard.
-- **`Core/` & `Theories/` & `AuditCmd.lean`**: copied verbatim from `lean/KLawC/`.
-- **`Brackets/L*.lean` & `Caps.lean`**: progressive bracket tables and delegation caps.
-- **`Shards/S0000.lean`, …**: groups up to `SHARD_MODS = 400` modules each, running `#audit_axioms` per shard.
+- **`KLawC.lean`** (project root): root module importing `Core`, `Theories`, and every shard. There is no whole-project `Audit.lean`; each shard runs `#audit_axioms` itself.
+- **`Core.lean`, `Theories.lean`, `Core/` & `Theories/` & `AuditCmd.lean`**: copied verbatim from `lean/KLawC/`.
+- **`Laws/` & `Refs/`**: 128 hash-partitioned buckets each, with 2 MiB sub-splits (Section 2).
+- **`Checks/`**: semantic check modules chunked by 400 items, identified by single-letter prefixes (Section 3). Each fine row (`fines.jsonl`) is attributed to exactly one side: rows over the cap go to `P` as individual counterexamples (`p{k}_over`), rows within go to `W` in 400-item lists (`fs`). Both sides use the row number as the identifier, so no row appears twice.
+- **Stage root modules**: `Brackets/L*.lean` (progressive bracket tables) and `Caps.lean` (delegation caps, `klaw-num` stage); `Delegs.lean`, `Surcharges.lean`, `Mirrors.lean`, `Quorums.lean`, `Limitations.lean`, `HoursChecks.lean`, `AmendImpact.lean` (`klaw-tables` stage); `PenaltyTargets.lean` (penalty stage); `Dates.lean`/`Periods.lean` when needed.
+- **`Shards/S000.lean`, `S001.lean`, …**: groups of up to `SHARD_MODS = 400` generated modules each (core modules excluded from the count but imported by every shard), running `#audit_axioms` per shard. If there are no generated modules to audit, no empty `S000` is created and a warning is printed.
+- **`<out>/check_symbols.json`**: maps integer atom/act IDs back to Korean source phrases (Section 4).
 
 ## 2. Hash Buckets (`Laws/`, `Refs/`) and Naming
 
@@ -52,8 +58,8 @@ Semantic check modules in `Checks/` are chunked by 400 items and identified by s
 - `V`: `Specialis.resolves` (textual marker override)
 - `Q`: `disjointQ_sound` (numeric mismatch)
 - `T`: `Typing.wellTyped` / `LocalReserve.*` (statutory reservation candidates hash-partitioned into 64 buckets `T00..T63`)
-- `P`: `Fine.over` (fine ceiling exceeded)
-- `W`: `Fine.all_within` (400-item compliant fine batch)
+- `P`: `FineA.over` (fine amount exceeds every authority cap; one theorem per row)
+- `W`: `FineA.all_within` (400-item batch within caps or zero amount)
 - `Z`: `Farkas.check_sound` (deadline contradiction)
 
 ## 4. `check_symbols.json` and Incremental `write_if_changed`

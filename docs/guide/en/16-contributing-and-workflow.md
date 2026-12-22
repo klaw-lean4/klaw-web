@@ -3,66 +3,57 @@ id: contributing-and-workflow
 order: 16
 lang: en
 title: Contributing and Workflow
-summary: How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, dev/<category>-<task> branching, PR review rules, and develop auto-merge.
-updated: 2026-12-19
+summary: How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, mission tracks and the 9-repository split, dev/<category>-<task> branching, PR review, and human-exclusive approval/merge.
+updated: 2026-12-20
 basis_commit: d2866da6823b
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
   - docs/agents/README.md
+  - docs/agents/PR_RULES.md
+  - docs/agents/REVIEW_PROTOCOL.md
   - docs/BRAINSTORMING.md
   - docs/REVIEW.md
-  - docs/agents/REVIEW_PROTOCOL.md
+  - .github/PULL_REQUEST_TEMPLATE.md
+  - repos.lock.json
 keywords:
   - contributing
   - workflow
   - branches
   - review
-  - auto-merge
+  - human approval
   - no runtime LLM
 ---
 
 # Contributing and Workflow
 
-Humans and AI agents read different entry points. Humans read `CONTRIBUTING.md`; agents read `AGENTS.md` plus the procedure manuals in `docs/agents/` (workflow, review, ideas, shared server, writing on GitHub). The pipeline and proof invariants are the same for both; only duties that weigh differently, such as reviewing other PRs, are written separately.
+The project is split across 9 repositories: this hub (Lean kernel, generator, orchestrator), `klaw-spec` (immutable spec/governance), `klaw-ingest` (collection/XML), `klaw-parser` (sentence parser), `klaw-verify` (verification engine), `klaw-store` (store/serving), `klaw-web` (portal/site), `klaw-infra` (private operations), and `reports` (daily reports). Stage binaries are pinned by tag/revision in `repos.lock.json`, and changes go as PRs to the repository that owns the code.
+
+Humans and AI agents read different entry points. Humans read `CONTRIBUTING.md`; agents read `AGENTS.md` plus the procedure manuals in `docs/agents/`. Where documents disagree, `AGENTS.md` is the top-level norm—for example, `CONTRIBUTING.md` still describes auto-merge and an `opaque` exception, but current `AGENTS.md` and the actual `scripts/check.sh` do neither (Section 4 below, Chapter 11).
 
 ## 1. Contributing Without Lean (`CONTRIBUTING.md`)
 
 - **Review `review`-labeled issues** against `law.go.kr` source texts (`docs/REVIEW.md`).
-- **Report false positives** using the issue template (confirmed cases become unit/regression tests in the relevant Rust crates such as `crates/ksem-front`, `crates/klaw-resolve`, and `crates/klaw-check`).
+- **Report false positives** using the issue template (confirmed cases become minimal-repro unit/regression tests in the owning crate's test suite, e.g. `crates/ksem-front`, `crates/klaw-resolve`, and `crates/klaw-check` in the split repositories).
 - **Collect alternative readings** in GitHub Discussions.
 
 Only official sources (statutes, court precedents, Constitutional Court decisions, official interpretations) are accepted; academic theories are excluded.
 
 ## 2. Zero Runtime LLMs (and the One Offline Exception)
 
-No LLM may ever run inside the verification pipeline (`AGENTS.md` §1). The sole permitted use is offline: feeding **failed sentences** to an LLM to propose updates to declarative rule tables (predicates, lexer, grammar), which are accepted only if a deterministic gate confirms: (1) only data tables changed, (2) corpus parse rate does not drop and **previously parsed IRs do not change**, (3) `scripts/check.sh` passes (`CHECK OK`), and (4) provenance is recorded.
+No LLM may ever run inside the verification pipeline (`AGENTS.md` §3): parsing, normalization, clash judgment, and Lean verification are 100% deterministic, so the same input always yields the same output. Even the rule-table proposal tool follows this: `klaw-tools propose-norm-rules` rejects LLM options and proposes updates from word-frequency tables of parseable sentences only. Accepted proposals land in rule tables (data); execution afterwards is deterministic code only.
 
 ## 3. Idea → Issue → PR
 
-Open-ended problems start in GitHub Discussions **Ideas** (diverge independently before reading others' proposals, then converge via comparison table for human selection). Agreed bugs and tasks get an **Issue** first—recording ≥ 2 candidate causes or approaches and decisive evidence per `docs/BRAINSTORMING.md`—followed by a **PR** (`Fixes #N`).
+- **Workflow**: Open-ended problems start in Discussions **Ideas** (diverge independently before reading others' proposals, then converge via comparison table). Agreed bugs/tasks get an **Issue** first (listing ≥ 2 candidate causes/approaches and decisive evidence per `docs/BRAINSTORMING.md`), then a **PR** (`Fixes #N`). Every issue and PR belongs to a mission track: M0 immutable spec/reliability, M1 statute-vs-statute, M2 judgments/interpretation, M3 new/enacted legislation, M4 National Assembly bills. No M1–M4 feature work proceeds while M0 invariants are broken.
+- **Branches**: Always branch off `develop` as `dev/<category>-<task>` (e.g., `dev/feat-…`, `dev/fix-…`, `dev/docs-…`, `dev/refactor-…`, `dev/test-…`, `dev/chore-…`, `dev/parser-…`, `dev/lean-…`). Never use agent-name prefixes (`claude/…`) or `develop/<task>`. PRs target `develop`; `main` only receives PRs from `develop`.
+- **Never commit (`AGENTS.md` §6)**: raw `law.go.kr` XMLs/snapshots/build outputs, API keys (`OC`), personal emails/local paths, or server addresses/accounts/paths and webhook URLs. The repository is public, so the same values stay out of issues, PRs, and Discussions; only hand-written synthetic fixtures belong in `tests/samples/`.
 
-## 4. Branches and Never-Commit Rules
+## 4. PR Reviews, Approval, and Merge
 
-- **Branches**: Always branch off `develop` as `dev/<category>-<task>` (e.g., `dev/feat-…`, `dev/fix-…`, `dev/docs-…`, `dev/refactor-…`, `dev/test-…`, `dev/chore-…`, `dev/parser-…`, `dev/lean-…`). Never use agent-name prefixes (`claude/…`) or `develop/<task>`. PRs target `develop`; `main` receives PRs only from `develop`.
-- **Never commit (`AGENTS.md` §6)**: raw `law.go.kr` XMLs/snapshots/build outputs, API keys (`OC`), personal emails/local paths, or server addresses/accounts/paths and webhook URLs. Because the repository is public, keep these out of issues, PRs, and Discussions as well; only hand-written synthetic fixtures belong in `tests/samples/`.
-
-## 5. PR Reviews and Stopping Conditions
-
-1. **Before opening your own PR**: Agents on the automatic-review roster and scheduled autonomous agents must review **all** open PRs first—even unrelated files. For humans and single-PR human-directed agents, this is recommended rather than a precondition (#148).
-2. **Independent verification**: Never copy the author's `CHECK OK`; run `scripts/check.sh` and counterexample checks yourself.
-3. **Review format & stopping rules**: Follow `docs/agents/REVIEW_PROTOCOL.md` with at least one alternative or open question on round 1. Separate **blocking** vs. **non-blocking** findings; re-review only when `HEAD` changes (diff-only, max 3 rounds per reviewer).
-
-## 6. `develop` Merge Conditions and Human-Approval Paths
-
-PRs to `develop` may be squash-merged once `scripts/check.sh` + CI pass, every listed automatic-review agent whose account differs from the author approves (at least one required), and zero Request changes remain. PRs touching the Lean kernel (`lean/KLawC/Core/`, `Theories/`), `Audit*.lean`, CI workflows (`.github/workflows/`), `scripts/check.sh`, top-level configuration (`.dockerignore`, `.gitignore`, `.gitattributes`, `.gemini/`), the agent skill store (`.claude/skills/`, `crates/klaw-tools/src/skill_check.rs`, `THIRD_PARTY_NOTICES.md`), or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` also require human approval. Skills are added one per PR and vetted with `vet-skill` (`.claude/skills/README.md`).
-
-## 7. Mention Rules
-
-Do not ping humans with `@login` in PRs, issues, or commits—use backticks or plain names. Mention a person at most once per PR/issue only when a human-only decision (merge approval, reading choice) is required right now. Agents never mention other agents; `klaw-tools mention-audit --repo klaw-lean4/klaw-lean4` audits compliance afterward.
-
-## Summary
-
-- You can contribute without Lean through source-text verification, false-positive reports, and alternative readings.
-- Runtime LLMs are strictly banned; offline rule-table proposals must pass deterministic gates.
-- Use `dev/<category>-<task>` branches off `develop`, file an issue first, and never commit raw statutory data, secrets, or local/server paths.
+- **Issue lease**: on starting, assign yourself, add the `status:in-progress` label, and leave a plan comment. The lease expires after 24 hours without activity.
+- **Independent pre-review**: agents verify independently instead of copying the author's "CHECK OK", and deliver verdicts as comment reviews only, tagged `[AGENT-REVIEW: READY_FOR_HUMAN]`, `[AGENT-REVIEW: CHANGES_NEEDED]`, or `[AGENT-REVIEW: ESCALATE_TO_HUMAN]`, with findings split into blocking vs. non-blocking (`docs/agents/REVIEW_PROTOCOL.md`), at least one alternative or open question on round 1, and re-review only when `HEAD` changes (diff-only, max 3 rounds per reviewer). Agents on the automatic-review roster and scheduled autonomous agents must review all open PRs before opening their own—even unrelated files; for humans and single-PR human-directed agents this is recommended rather than a precondition (#148).
+- **Human-exclusive gates**: approval and merge of every PR, lifting a spec freeze / final v2 RFC approval, final architecture decisions, and production deployment approval belong to humans. Agents never run approve/merge commands. There is no auto-merge. PRs touching the Lean kernel (`lean/KLawC/Core/`, `Theories/`), `Audit*.lean`, CI workflows (`.github/workflows/`), `scripts/check.sh`, top-level configuration, the agent skill store, or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` are likewise human-approved; skills are added one per PR and vetted with `vet-skill` (`.claude/skills/README.md`).
+- **Checks**: `bash scripts/check.sh` must print `CHECK OK`, and the CI `check`, `governance`, and `kernel-replay` jobs must pass (Chapter 15, Section 4).
+- **Commits**: Conventional Commits (`type(scope): summary`); agent commits carry `Agent-Session:` and `Verified-By:` trailers. Stage only named files (no `git add .`); no history rewriting (force push, rebase, amend)—resolve conflicts with `git merge origin/develop` only.
+- **Mentions**: refer to people by backticked login or name; mention once per PR/issue only when a decision only they can make is needed, and never mention between agents. Audit afterwards with `cargo run --locked --bin klaw-tools -- mention-audit --repo klaw-lean4/klaw-lean4`.
