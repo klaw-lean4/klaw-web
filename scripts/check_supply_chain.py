@@ -120,6 +120,33 @@ def _has_unquoted_brackets(s: str) -> bool:
     return False
 
 
+def _flow_braces_balanced(s: str) -> bool:
+    """True when `{...}` flow mapping braces are balanced on a single line, no `[`/`]`."""
+    quote: str | None = None
+    escaped = False
+    depth = 0
+    for ch in s:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif ch in "[]":
+            return False
+    return depth == 0 and quote is None
+
+
 def _unquote_scalar(raw: str, where: str) -> str:
     s = raw.strip()
     if not s:
@@ -396,6 +423,15 @@ def _collect_workflow_refs(
             block_content_indent = None
             continue
         if re.match(r"^\s*(?:-\s+)?\{", stripped):
+            # Multi-line flow mappings could hide a `uses:` value on a continuation
+            # line; reject them outright (block style only, fail closed; INV-08).
+            if not _flow_braces_balanced(stripped):
+                errors.append(
+                    f"{rel}:{lineno}: multi-line flow mapping is forbidden (block style only; INV-08)"
+                )
+                continue
+            if re.search(r"[{,]\s*['\"]?uses['\"]?\s*:\s*(?:[,}]|$)", stripped):
+                refs.append((lineno, ""))
             for m in flow_key_re.finditer(stripped):
                 refs.append((lineno, _unquote_uses(m.group(1))))
             continue
@@ -718,6 +754,11 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             "neg_flow_unpinned_uses",
             lambda d: append_wf(d, "      - {uses: actions/checkout@v4}\n"),
             "40-char lowercase commit SHA",
+        )
+        expect_fail(
+            "neg_multiline_flow_uses",
+            lambda d: append_wf(d, "      - {uses:\n          actions/checkout@v4}\n"),
+            "multi-line flow mapping",
         )
         expect_fail(
             "neg_missing_workflows",
