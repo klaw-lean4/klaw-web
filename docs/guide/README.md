@@ -34,7 +34,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-20 |
 | 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution &amp; National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-20 |
 | 15 | [신뢰 경계와 한계](ko/15-trust-and-limits.md) | [Trust Boundaries and Limitations](en/15-trust-and-limits.md) | 2026-12-20 |
-| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-20 |
+| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-23 |
 | 17 | [직접 실행해 보기](ko/17-quickstart-and-ops.md) | [Running It Yourself](en/17-quickstart-and-ops.md) | 2026-12-20 |
 | 18 | [컴파일러 분석 기법 해설](ko/18-compiler-techniques.md) | [Compiler Analysis Techniques](en/18-compiler-techniques.md) | 2026-12-20 |
 | 90 | [용어집](ko/90-glossary.md) | [Glossary](en/90-glossary.md) | 2026-12-20 |
@@ -64,7 +64,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 13 | `grades-and-outputs` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 5 / 3 | 핵심 요약 (3/5절) |
 | 14 | `pilot-constitution` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 5 / 3 | 핵심 요약 (3/5절) |
 | 15 | `trust-and-limits` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 9 / 4 | 핵심 요약 (4/9절) |
-| 16 | `contributing-and-workflow` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 7 / 4 | 핵심 요약 (4/7절) |
+| 16 | `contributing-and-workflow` | 2026-12-23 (`8ab4367cc63d`) | 2026-12-23 (`8ab4367cc63d`) | 7 / 4 | 핵심 요약 (4/7절) |
 | 17 | `quickstart-and-ops` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 6 / 6 | 절 수 동일 (6/6절) |
 | 18 | `compiler-techniques` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 7 / 2 | 핵심 요약 (2/7절) |
 | 90 | `glossary` | 2026-12-20 (`d2866da6823b`) | 2026-12-20 (`d2866da6823b`) | 4 / 4 | 절 수 동일 (4/4절) |

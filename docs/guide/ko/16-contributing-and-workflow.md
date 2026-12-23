@@ -4,8 +4,8 @@ order: 16
 lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙, 아이디어→이슈→PR 흐름, 미션 트랙과 9개 저장소 분할, 브랜치 이름, PR 리뷰와 사람 독점 승인·병합 규칙을 설명합니다.
-updated: 2026-12-20
-basis_commit: d2866da6823b
+updated: 2026-12-23
+basis_commit: 8ab4367cc63d
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -104,7 +104,7 @@ klaw는 기능별 9개 저장소로 나뉘어 있습니다. 허브(`klaw-lean4`,
 
 ## 7. 멘션 규칙
 
-PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(병합 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. 사후 감사는 `cargo run --locked --bin klaw-tools -- mention-audit --repo klaw-lean4/klaw-lean4`(`klaw-tools mention-audit`)로 돌립니다.
+PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(병합 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. 멘션 감사의 정본은 `klaw-spec`의 `klaw-gov mention-audit`입니다.
 
 ## 정리
 
