@@ -857,8 +857,8 @@
     },
     {
       "basis_commit": {
-        "en": "d2866da6823b",
-        "ko": "d2866da6823b"
+        "en": "8ab4367cc63d",
+        "ko": "8ab4367cc63d"
       },
       "files": {
         "en": "docs/guide/en/16-contributing-and-workflow.md",
@@ -904,8 +904,8 @@
         "ko": "기여와 협업 규칙"
       },
       "updated": {
-        "en": "2026-12-20",
-        "ko": "2026-12-20"
+        "en": "2026-12-23",
+        "ko": "2026-12-23"
       }
     },
     {

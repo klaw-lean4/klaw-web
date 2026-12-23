@@ -4,8 +4,8 @@ order: 16
 lang: en
 title: Contributing and Workflow
 summary: How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, mission tracks and the 9-repository split, dev/<category>-<task> branching, PR review, and human-exclusive approval/merge.
-updated: 2026-12-20
-basis_commit: d2866da6823b
+updated: 2026-12-23
+basis_commit: 8ab4367cc63d
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -56,4 +56,4 @@ No LLM may ever run inside the verification pipeline (`AGENTS.md` §3): parsing,
 - **Human-exclusive gates**: approval and merge of every PR, lifting a spec freeze / final v2 RFC approval, final architecture decisions, and production deployment approval belong to humans. Agents never run approve/merge commands. There is no auto-merge. PRs touching the Lean kernel (`lean/KLawC/Core/`, `Theories/`), `Audit*.lean`, CI workflows (`.github/workflows/`), `scripts/check.sh`, top-level configuration, the agent skill store, or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` are likewise human-approved; skills are added one per PR and vetted with `vet-skill` (`.claude/skills/README.md`).
 - **Checks**: `bash scripts/check.sh` must print `CHECK OK`, and the CI `check`, `governance`, and `kernel-replay` jobs must pass (Chapter 15, Section 4).
 - **Commits**: Conventional Commits (`type(scope): summary`); agent commits carry `Agent-Session:` and `Verified-By:` trailers. Stage only named files (no `git add .`); no history rewriting (force push, rebase, amend)—resolve conflicts with `git merge origin/develop` only.
-- **Mentions**: refer to people by backticked login or name; mention once per PR/issue only when a decision only they can make is needed, and never mention between agents. Audit afterwards with `cargo run --locked --bin klaw-tools -- mention-audit --repo klaw-lean4/klaw-lean4`.
+- **Mentions**: refer to people by backticked login or name; mention once per PR/issue only when a decision only they can make is needed, and never mention between agents. The canonical mention audit is `klaw-gov mention-audit` in `klaw-spec`.

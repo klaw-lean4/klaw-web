@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-23
+
+- [기여와 협업 규칙(한·영) / contributing-and-workflow] 멘션 감사 안내를 `klaw-spec`의 `klaw-gov mention-audit` 정본 참조로 바꿨습니다. 허브 사본 제거 뒤 정본에 남아 있던 `klaw-tools mention-audit` 안내를 정리했습니다. (klaw-lean4/klaw-spec#7)
+- [contributing-and-workflow] Replaced the mention-audit instructions with a pointer to the canonical `klaw-gov mention-audit` in `klaw-spec`, clearing the stale `klaw-tools mention-audit` reference left after the hub copy removal. (klaw-lean4/klaw-spec#7)
+
 ## 2026-12-22
 
 - [구조 검사·수치 검사·소개·개요·생성 Lean·신뢰 경계·기여·빠른 시작·컴파일러 기법·FAQ / structure-checks, numeric-checks, preface, overview, generated-lean, trust-and-limits, contributing-and-workflow, quickstart-and-ops, compiler-techniques, faq] 7장 한국어 3절의 단일 링커 서술과 8·9절 참조 번호를 바로잡고, 10장 한국어 9절을 정리 앞으로 옮겼으며, `klaw-web` 단일 정본 기준에 맞춰 허브 자기지시어·이중 사본 문구와 `README.md` 판본 설명을 정합화했습니다. (#31)
