@@ -13,6 +13,7 @@ import {
 import { getCaseDetail, searchCases } from "../api/client";
 import type {
   CaseDetail,
+  CaseSection,
   CaseStatutoryAudit,
   CaseSummary,
   StatuteUsageCheck,
@@ -68,6 +69,19 @@ const OUTCOME_STYLE: Record<"positive" | "negative" | "neutral", string> = {
   negative: "border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300",
   neutral: "border-border bg-secondary text-muted-foreground",
 };
+
+/**
+ * 상단 메타 `holding`(`<판시사항>`)이 비어 있지 않을 때는 Plane-1 섹션 배열에 함께 들어온
+ * `판시사항`(`sec=18`) 중복 블록만 숨기고, `holding`이 비어 있을 때는 폴백으로 보존한다.
+ * `주문`·`판결요지`·`이유`(`sec=19`)·`전문`(`sec=20`)·`본문` 등 나머지 섹션은 그대로 유지한다.
+ */
+export function filterVisibleCaseSections(
+  holding: string,
+  sections: readonly CaseSection[],
+): CaseSection[] {
+  const hasHolding = holding.trim().length > 0;
+  return sections.filter((sec) => !(hasHolding && sec.title === "판시사항"));
+}
 
 export function CasesView() {
   const [query, setQuery] = useState("");
@@ -542,7 +556,7 @@ export function CasesView() {
                     ))}
                 </dl>
 
-                {selected.holding && (
+                {selected.holding.trim().length > 0 && (
                   <section className="space-y-1.5">
                     <h3 className="text-xs font-semibold text-card-foreground">판시사항</h3>
                     <p className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap break-words">
@@ -551,7 +565,7 @@ export function CasesView() {
                   </section>
                 )}
 
-                {selected.sections.map((sec, i) => (
+                {filterVisibleCaseSections(selected.holding, selected.sections).map((sec, i) => (
                   <section key={`${sec.title}-${i}`} className="space-y-1.5">
                     <h3 className="text-xs font-semibold text-card-foreground">{sec.title}</h3>
                     <p className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap break-words">

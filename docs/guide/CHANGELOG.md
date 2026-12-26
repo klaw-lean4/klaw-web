@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-26
+
+- [파이프라인 한 바퀴(한·영) / pipeline] 비법령 문서 표의 헌재결정례(`detc`)·판례(`prec`) 규범 분석 대상 칸에 `판시사항`(섹션 18)을 반영하고, `이유`(섹션 19)·`전문`(섹션 20)이 `no_sem` 구조화 섹션으로 보존되되 규범 추출에서는 제외됨을 명시했습니다. (#31)
+- [pipeline] Added `headnotes` (section 18) to the sections read as norms for `detc` and `prec`, and noted that `reasons` (section 19) and unsplit `full texts` (section 20) are preserved as `no_sem` structured sections without norm extraction. (#31)
+
 ## 2026-12-23
 
 - [기여와 협업 규칙(한·영) / contributing-and-workflow] 멘션 감사 안내를 `klaw-spec`의 `klaw-gov mention-audit` 정본 참조로 바꿨습니다. 허브 사본 제거 뒤 정본에 남아 있던 `klaw-tools mention-audit` 안내를 정리했습니다. (klaw-lean4/klaw-spec#7)

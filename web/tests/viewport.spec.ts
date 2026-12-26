@@ -223,3 +223,156 @@ test.describe("테마", () => {
     expect(log.errors, "앱이 남긴 콘솔 오류").toEqual([]);
   });
 });
+
+test.describe("판례 상세 섹션 패리티 (INV-10)", () => {
+  async function openLivePortal(page: Page) {
+    await page.route("**/v1/health", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true }),
+      }),
+    );
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    const dock = page.locator(DOCK_SELECTOR);
+    await expect(dock).toBeVisible();
+    await expect(dock.getByRole("button")).toHaveCount(TABS.length);
+    await expect(page.locator("header")).toContainText("실시간");
+  }
+
+  test("holding과 Plane-1 판시사항(sec=18) 공존 시 판시사항 중복을 억제하고 이유(19)·전문(20)을 표시한다", async ({
+    page,
+  }) => {
+    const log = watchConsole(page);
+    await page.route("**/v1/cases?*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          total: 1,
+          items: [
+            {
+              law_id: "prec:2025da901",
+              case_no: "2025다901",
+              case_name: "보증금반환",
+              court: "대법원",
+              decided_on: "2025-01-01",
+              judgment_type: "판결",
+              case_type: "민사",
+              holding_excerpt: "메타 원문 판시사항 요약",
+            },
+          ],
+        }),
+      }),
+    );
+    await page.route("**/v1/cases/prec%3A2025da901*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          law_id: "prec:2025da901",
+          case_no: "2025다901",
+          case_name: "보증금반환",
+          court: "대법원",
+          decided_on: "2025-01-01",
+          judgment_type: "판결",
+          case_type: "민사",
+          holding: "메타 원문 판시사항 본문입니다.",
+          cited_statutes: "민법 제618조",
+          cited_cases: "",
+          sections: [
+            { title: "주문", text: "상고를 기각한다." },
+            { title: "판결요지", text: "임대인은 보증금을 반환하여야 한다." },
+            { title: "판시사항", text: "중복되어서는 안 되는 섹션18 판시사항 본문." },
+            { title: "이유", text: "상고이유 제1점을 본다.\n원심의 판단은 정당하다." },
+            { title: "전문", text: "대법관 전원의 일치된 의견으로 주문과 같이 판결한다." },
+          ],
+          cited_laws: [],
+          findings: [],
+        }),
+      }),
+    );
+
+    await openLivePortal(page);
+    await selectTab(page, "판례 검토");
+
+    const main = page.locator("main");
+    await expect(main.locator("h3", { hasText: /^판시사항$/ })).toHaveCount(1);
+    await expect(main).toContainText("메타 원문 판시사항 본문입니다.");
+    await expect(main).not.toContainText("중복되어서는 안 되는 섹션18 판시사항 본문.");
+    await expect(main.locator("h3", { hasText: /^주문$/ })).toHaveCount(1);
+    await expect(main.locator("h3", { hasText: /^판결요지$/ })).toHaveCount(1);
+    await expect(main.locator("h3", { hasText: /^이유$/ })).toHaveCount(1);
+    await expect(main).toContainText("상고이유 제1점을 본다.");
+    await expect(main.locator("h3", { hasText: /^전문$/ })).toHaveCount(1);
+    await expect(main).toContainText("대법관 전원의 일치된 의견으로 주문과 같이 판결한다.");
+
+    await expectNoHorizontalOverflow(page, "판례 상세 섹션 중복 억제");
+    expect(log.pageErrors, "처리되지 않은 예외").toEqual([]);
+    expect(log.errors, "앱이 남긴 콘솔 오류").toEqual([]);
+  });
+
+  test("holding이 비어 있을 때는 Plane-1 판시사항(sec=18) 섹션을 폴백으로 보존한다", async ({
+    page,
+  }) => {
+    const log = watchConsole(page);
+    await page.route("**/v1/cases?*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          total: 1,
+          items: [
+            {
+              law_id: "prec:2025da902",
+              case_no: "2025다902",
+              case_name: "폴백대조",
+              court: "대법원",
+              decided_on: "2025-01-02",
+              judgment_type: "판결",
+              case_type: "민사",
+              holding_excerpt: "",
+            },
+          ],
+        }),
+      }),
+    );
+    await page.route("**/v1/cases/prec%3A2025da902*", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          law_id: "prec:2025da902",
+          case_no: "2025다902",
+          case_name: "폴백대조",
+          court: "대법원",
+          decided_on: "2025-01-02",
+          judgment_type: "판결",
+          case_type: "민사",
+          holding: "   ",
+          cited_statutes: "",
+          cited_cases: "",
+          sections: [
+            { title: "판시사항", text: "메타 공백 시 보존되는 섹션18 판시사항 본문." },
+            { title: "이유", text: "이유 섹션 본문." },
+          ],
+          cited_laws: [],
+          findings: [],
+        }),
+      }),
+    );
+
+    await openLivePortal(page);
+    await selectTab(page, "판례 검토");
+
+    const main = page.locator("main");
+    await expect(main.locator("h3", { hasText: /^판시사항$/ })).toHaveCount(1);
+    await expect(main).toContainText("메타 공백 시 보존되는 섹션18 판시사항 본문.");
+    await expect(main.locator("h3", { hasText: /^이유$/ })).toHaveCount(1);
+    await expect(main).toContainText("이유 섹션 본문.");
+
+    await expectNoHorizontalOverflow(page, "판례 상세 섹션 폴백 보존");
+    expect(log.pageErrors, "처리되지 않은 예외").toEqual([]);
+    expect(log.errors, "앱이 남긴 콘솔 오류").toEqual([]);
+  });
+});
