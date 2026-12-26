@@ -4,8 +4,8 @@ order: 6
 lang: en
 title: A Tour of the Pipeline
 summary: The Rust driver klaw-build's 12-stage pipeline from raw law.go.kr XML through Lean verification to Lean theorems, full snapshot builds (90 non-statute kinds), and targeted slices.
-updated: 2026-12-20
-basis_commit: d2866da6823b
+updated: 2026-12-26
+basis_commit: c33448fb98d0
 sources:
   - crates/klaw-build/src/main.rs
   - crates/klaw-build/src/slice.rs
@@ -98,15 +98,15 @@ Non-statute sources span 90 document kinds (`kdocs` in `klaw-xml` (`klaw-ingest`
 
 | Type | Sections read as norms | Compared with |
 |---|---|---|
-| Constitutional Court decisions `detc` | holding summary, disposition | norms of the cited statutes; dispositions only within the document |
-| Court precedents `prec` | holding summary, disposition | same |
+| Constitutional Court decisions `detc` | headnotes, holding summary, disposition | norms of the cited statutes; dispositions only within the document |
+| Court precedents `prec` | headnotes, holding summary, disposition | same |
 | Legal interpretations `expc` | answer | same |
 | Administrative appeal decisions `decc` | holding summary, disposition | same |
 | Treaties `trty` | articles of the main text | only within that treaty (treaty rank: #190) |
 | Annexes and forms `licbyl` | annex text inside the statute XML; table lines and non-sentences are only counted | norms of the parent statute's family |
 
-- Reasons and full texts mix in party arguments and findings of fact, so they are not read as norms.
-- A summary or disposition concerns one case, so each norm carries the condition "사안: case number". Because of it, a contradiction involving these documents never reaches B (all situations), only C (with a witness).
+- Reasons (section 19) and unsplit full texts (section 20) are preserved as structured sections (`no_sem`), but because they mix in party arguments, findings of fact, and dissenting opinions, they are not read as norms.
+- A headnote, summary, or disposition concerns one case, so each norm carries the condition "사안: case number". Because of it, a contradiction involving these documents never reaches B (all situations), only C (with a witness).
 - Statute context does not come from a norms-file option: there is no `--norms-from`. `full` passes the statute task's parse cache and `state.json` to document tasks, which read statutes via `--context`. Statute-to-statute pairs were already checked in the statute build and are not counted again.
 - The Constitutional Court cross-check is enabled with `full --detc`. Precedent body collection is complete, and precedents are also served from the store (`kind=prec`) and the portal's precedent-review screen (Chapter 1, checked 2026-12-19).
 - Results land in `<out>/<type>/` with the same files as a statute build. Large non-statute corpora are automatically sharded with corpus-specific ceilings (`eflaw_history` up to 10,000, long-body corpora `ttSpecialDecc` / `ordinbyl` / `nlrc` / `prec` up to 15,000, and other bulk corpora `max(--ordin-shard-max, 25,000)`, while honoring any smaller `--ordin-shard-max`; the `--ordin-shard-max` default is 45,000) and merged into `summary.json`.
