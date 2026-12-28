@@ -11,17 +11,17 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Check guide consistency and mechanical invariants
         run: python3 scripts/check_guide.py
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.23.5
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install and build web portal
@@ -36,17 +36,17 @@ jobs:
           npm run test:viewport
 
   governance:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: 1.100.1
       - name: Install klaw-gov
-        run: cargo install --git https://github.com/klaw-lean4/klaw-spec --tag v0.1.0 klaw-gov --locked
+        run: cargo install --git https://github.com/klaw-lean4/klaw-spec --rev c3d4d3521aa9b26d8e597cef04b189bb89ed470d klaw-gov --locked # v0.1.0
       - name: Commit check
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then

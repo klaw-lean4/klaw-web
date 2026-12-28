@@ -1,14 +1,17 @@
 -- PDF 조판용 pandoc Lua 필터 (docs/guide, klaw-tools guide-build 가 쓴다)
 -- 1. 코드 블록: 탭을 열 위치 기준으로 펼치고, 긴 줄을 표시 폭 기준으로 접으며, 펜스 언어·속성·식별자와 빈 블록을 보존한다.
 -- 2. 인라인 코드: 같은 통합 글꼴 분류 + 연속 공백 보존 + 긴 식별자 줄바꿈 허용.
--- 3. 본문·제목 글자: 본문과 코드가 단일 기호 판정(is_sym)을 공유하며, 제목 안 기호는 PDF 책갈피에서 소실되지 않게 원문 문자를 유지한다.
+-- 3. 본문·제목 글자: 본문(Str), 코드(CodeBlock·Code), 제목(header.tex \guidesymclass)이 완전히 동일한
+--    단일 BMP 기호표(SYM_SINGLE + SYM_RANGES)를 공유하며, 제목 안 기호는 PDF 책갈피에서 소실되지 않게 원문 문자를 유지한다.
 -- 기본 TeX 배포판에 있는 fancyvrb 만 쓴다 (fvextra 없이).
 
 local WRAP = 92 -- 코드 블록 한 줄의 최대 칸 수 (전각·한글·넓은 이모지 = 2칸)
 
--- 단일 기호 판정: 본문(Str)과 고정폭 코드(CodeBlock, Code)가 똑같은 기준을 공유한다.
--- 상자 그림 문자(0x2500..0x257F)와 기본 인용부호(0x2018..0x201D)는 고정폭 열 정렬과 주 글꼴 조판을 위해 기본 글꼴에 둔다
--- (만약 글꼴에 글리프가 없으면 header.tex 의 \tracinglostchars=3 이 즉시 빌드를 실패시킨다).
+-- 단일 BMP 기호표: 본문(Str), 코드(CodeBlock·Code), 제목(header.tex \guidesymclass)이 1:1로 공유한다.
+-- 1) 상자 그림 문자(0x2500..0x257F)와 기본 인용부호(0x2018..0x201D)는 고정폭 열 정렬과 주 글꼴 조판을 위해 기본 글꼴에 둔다.
+-- 2) 보충 평면 넓은 이모지(0x1F300..0x1FAFF)는 BMP 기술 기호 글꼴(DejaVu Sans, Segoe UI Symbol)에 글리프가 없고
+--    해설서 작성 규칙상 사용하지 않으므로 display_width(2칸)에서만 폭을 세고 is_sym 에서는 제외한다.
+--    만약 글꼴에 없는 문자가 제목이나 본문에 들어오면 header.tex 의 \tracinglostchars=3 이 동일하게 빌드를 실패시킨다.
 local SYM_SINGLE = {
   [0x00A7] = true, -- §
   [0x00AC] = true, -- ¬
@@ -19,6 +22,19 @@ local SYM_SINGLE = {
   [0x00B9] = true, -- ¹
   [0x00D7] = true, -- ×
   [0x00F7] = true, -- ÷
+}
+
+local SYM_RANGES = {
+  { 0x0370, 0x03FF }, -- 그리스 문자 (α, ε, λ 등)
+  { 0x2010, 0x2015 }, -- 하이픈·대시 (–, —)
+  { 0x2020, 0x2027 }, -- 불릿·줄임표 (•, …)
+  { 0x2030, 0x205E }, -- 일반 문장부호 기호 (‰, ′, ″, ※ 등)
+  { 0x2070, 0x209F }, -- 위·아래 첨자 (₀, ₁, ₂ 등)
+  { 0x2100, 0x214F }, -- 글자꼴 기호 (ℕ, ℚ, ℝ, ℤ 등)
+  { 0x2190, 0x23FF }, -- 화살표·수학 연산자·기술 기호 (→, ⇒, ∀, ∃, ∈, ∉, −, ∘, ∧, ∨, ≤, ≥, ⊆, ⊢, ⊨ 등)
+  { 0x25A0, 0x27BF }, -- 도형·기타 기호 (►, ◄, ▼, △, ○ 등)
+  { 0x27C0, 0x27FF }, -- 수학 괄호·긴 화살표 (⟦, ⟧, ⟨, ⟩, ⟶, ⟺ 등)
+  { 0x2900, 0x2AFF }, -- 보충 화살표·수학 연산자 (⤇, ⧺ 등)
 }
 
 local function is_halfwidth_cjk(cp)
@@ -59,17 +75,11 @@ end
 local function is_sym(cp)
   if is_cjk_font(cp) or is_zero_width(cp) then return false end
   if SYM_SINGLE[cp] then return true end
-  return (cp >= 0x0370 and cp <= 0x03FF)     -- 그리스 문자 (α, ε, λ 등)
-      or (cp >= 0x2010 and cp <= 0x2015)     -- 하이픈·대시 (–, —)
-      or (cp >= 0x2020 and cp <= 0x2027)     -- 불릿·줄임표 (•, …)
-      or (cp >= 0x2030 and cp <= 0x205E)     -- 일반 문장부호 기호
-      or (cp >= 0x2070 and cp <= 0x209F)     -- 위·아래 첨자 (₀, ₁, ₂ 등)
-      or (cp >= 0x2100 and cp <= 0x214F)     -- 글자꼴 기호 (ℕ, ℚ, ℝ, ℤ 등)
-      or (cp >= 0x2190 and cp <= 0x23FF)     -- 화살표·수학 연산자·기술 기호 (→, ⇒, ∀, ∃, ∈, ∉, −, ∘, ∧, ∨, ≤, ≥, ⊆, ⊢, ⊨ 등)
-      or (cp >= 0x25A0 and cp <= 0x27BF)     -- 도형·기타 기호 (►, ◄, ▼, △, ○ 등)
-      or (cp >= 0x27C0 and cp <= 0x27FF)     -- 수학 괄호·긴 화살표 (⟦, ⟧, ⟨, ⟩, ⟶, ⟺ 등)
-      or (cp >= 0x2900 and cp <= 0x2AFF)     -- 보충 화살표·수학 연산자
-      or is_wide_emoji(cp)
+  for i = 1, #SYM_RANGES do
+    local r = SYM_RANGES[i]
+    if cp >= r[1] and cp <= r[2] then return true end
+  end
+  return false
 end
 
 local function display_width(cp)
