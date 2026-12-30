@@ -13,7 +13,11 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    (`directory: "/"`) and `npm` (`directory: "/web"`) entries, each pinned to
    `target-branch: "develop"`, `schedule.interval: "weekly"`, a bounded
    `open-pull-requests-limit`, and the expected `commit-message.prefix`. Only
-   allowlisted keys are accepted and any auto-merge key is rejected.
+   allowlisted keys are accepted and any auto-merge key is rejected. The
+   klaw-spec#45 allowlist extension is supported: `schedule.day` (`monday`..`sunday`),
+   `schedule.time` (24h `HH:MM`), `schedule.timezone` (`Asia/Seoul` only),
+   `groups.<name>.update-types` (`minor`/`patch` only; `major` rejected), and
+   `ignore` (`dependency-name` only, value `klaw-*`/`ksem-*` only).
 3. Node contract: `.nvmrc` pins an exact `x.y.z` version, `web/package.json`
    declares exactly `engines.node = ">=x.y.z <major+1"`, every `setup-node` step
    (case-insensitively across workflows and local composite actions under
@@ -58,8 +62,24 @@ ALLOWED_UPDATE_KEYS = {
     "schedule",
     "open-pull-requests-limit",
     "commit-message",
+    "groups",
+    "ignore",
 }
 FORBIDDEN_KEY_TOKENS = ("auto", "merge")
+# klaw-spec#45 allowlist extension (parity with klaw-gov supply-chain-check).
+DEPENDABOT_ALLOWED_DAYS = {
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+}
+DEPENDABOT_ALLOWED_UPDATE_TYPES = {"minor", "patch"}
+DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES = {"klaw-*", "ksem-*"}
+DEPENDABOT_ALLOWED_TIMEZONES = {"Asia/Seoul"}
+SCHEDULE_TIME_RE = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
 class YamlSubsetError(Exception):
@@ -293,6 +313,10 @@ def _unquote_scalar(raw: str, where: str) -> str:
         return s[1:-1].replace("''", "'")
     if s[-1] in ('"', "'"):
         raise YamlSubsetError(f"{where}: stray quote in scalar {raw!r}")
+    if s[0] in "&*!|>%@`":
+        raise YamlSubsetError(
+            f"{where}: YAML indicator {s[0]!r} is forbidden in unquoted scalar {raw!r}"
+        )
     return s
 
 
@@ -486,12 +510,102 @@ def check_dependabot(root: pathlib.Path, errors: list[str]) -> None:
                 f"{where} ({eco}): `target-branch` must be 'develop' (found {entry.get('target-branch')!r})"
             )
         schedule = entry.get("schedule")
-        if not isinstance(schedule, dict) or set(schedule) != {"interval"}:
-            errors.append(f"{where} ({eco}): `schedule` must define only `interval`")
-        elif schedule.get("interval") != "weekly":
+        if (
+            not isinstance(schedule, dict)
+            or "interval" not in schedule
+            or not set(schedule) <= {"interval", "day", "time", "timezone"}
+        ):
             errors.append(
-                f"{where} ({eco}): `schedule.interval` must be 'weekly' (found {schedule.get('interval')!r})"
+                f"{where} ({eco}): `schedule` must define `interval` and only optional "
+                "`day`/`time`/`timezone`"
             )
+        else:
+            if schedule.get("interval") != "weekly":
+                errors.append(
+                    f"{where} ({eco}): `schedule.interval` must be 'weekly' (found {schedule.get('interval')!r})"
+                )
+            if "day" in schedule:
+                day = schedule.get("day")
+                if not isinstance(day, str) or day not in DEPENDABOT_ALLOWED_DAYS:
+                    errors.append(
+                        f"{where} ({eco}): `schedule.day` must be a lowercase weekday "
+                        f"monday..sunday (found {day!r})"
+                    )
+            if "time" in schedule:
+                tm = schedule.get("time")
+                if not isinstance(tm, str) or not SCHEDULE_TIME_RE.fullmatch(tm):
+                    errors.append(
+                        f"{where} ({eco}): `schedule.time` must be 24h `HH:MM` in 00:00..23:59 "
+                        f"(found {tm!r})"
+                    )
+            if "timezone" in schedule:
+                tz = schedule.get("timezone")
+                if not isinstance(tz, str) or tz not in DEPENDABOT_ALLOWED_TIMEZONES:
+                    errors.append(
+                        f"{where} ({eco}): `schedule.timezone` must be 'Asia/Seoul' (found {tz!r})"
+                    )
+        if "groups" in entry:
+            groups = entry.get("groups")
+            if not isinstance(groups, dict) or not groups:
+                errors.append(f"{where} ({eco}): `groups` must be a non-empty mapping")
+            else:
+                for gname, gdef in groups.items():
+                    gwhere = f"{where} ({eco}): groups.{gname}"
+                    if not isinstance(gdef, dict):
+                        errors.append(f"{gwhere} must be a mapping")
+                        continue
+                    extra_gkeys = sorted(set(gdef) - {"patterns", "update-types"})
+                    if extra_gkeys:
+                        errors.append(
+                            f"{gwhere}: unsupported key(s) {extra_gkeys} "
+                            "(allowlist: patterns, update-types)"
+                        )
+                    pats = gdef.get("patterns")
+                    if (
+                        not isinstance(pats, list)
+                        or not pats
+                        or any(not isinstance(p, str) or not p.strip() for p in pats)
+                    ):
+                        errors.append(
+                            f"{gwhere}: `patterns` must be a non-empty list of strings"
+                        )
+                    if "update-types" in gdef:
+                        uts = gdef.get("update-types")
+                        if not isinstance(uts, list) or not uts:
+                            errors.append(
+                                f"{gwhere}: `update-types` must be a non-empty list of strings"
+                            )
+                        else:
+                            for ut in uts:
+                                if (
+                                    not isinstance(ut, str)
+                                    or ut not in DEPENDABOT_ALLOWED_UPDATE_TYPES
+                                ):
+                                    errors.append(
+                                        f"{gwhere}: `update-types` value {ut!r} is not allowed "
+                                        "(allowlist: minor, patch; major rejected)"
+                                    )
+        if "ignore" in entry:
+            ignore = entry.get("ignore")
+            if not isinstance(ignore, list) or not ignore:
+                errors.append(f"{where} ({eco}): `ignore` must be a non-empty list")
+            else:
+                for item in ignore:
+                    if not isinstance(item, dict) or set(item) != {"dependency-name"}:
+                        errors.append(
+                            f"{where} ({eco}): `ignore` item must define only `dependency-name` "
+                            f"(found {item!r})"
+                        )
+                        continue
+                    dep_name = item.get("dependency-name")
+                    if (
+                        not isinstance(dep_name, str)
+                        or dep_name not in DEPENDABOT_ALLOWED_IGNORE_DEPENDENCIES
+                    ):
+                        errors.append(
+                            f"{where} ({eco}): `ignore.dependency-name` value {dep_name!r} is not "
+                            "allowed (allowlist: klaw-*, ksem-*)"
+                        )
         limit = entry.get("open-pull-requests-limit")
         if not isinstance(limit, str) or not re.fullmatch(r"[1-5]", limit):
             errors.append(
@@ -1299,6 +1413,130 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "version: 2\nupdates: {package-ecosystem: npm}\n", encoding="utf-8"
             ),
             "flow-style brackets",
+        )
+
+        # klaw-spec#45 allowlist extension: schedule day/time/timezone, groups
+        # update-types (minor/patch only), ignore (dependency-name, klaw-*/ksem-* only).
+        extended_dep = (
+            "version: 2\n"
+            "updates:\n"
+            '  - package-ecosystem: "github-actions"\n'
+            '    directory: "/"\n'
+            '    target-branch: "develop"\n'
+            "    schedule:\n"
+            '      interval: "weekly"\n'
+            '      day: "thursday"\n'
+            '      time: "09:00"\n'
+            '      timezone: "Asia/Seoul"\n'
+            "    open-pull-requests-limit: 3\n"
+            "    commit-message:\n"
+            '      prefix: "ci(deps)"\n'
+            "    groups:\n"
+            "      minor-and-patch:\n"
+            "        patterns:\n"
+            '          - "*"\n'
+            "        update-types:\n"
+            '          - "minor"\n'
+            '          - "patch"\n'
+            "    ignore:\n"
+            '      - dependency-name: "klaw-*"\n'
+            '  - package-ecosystem: "npm"\n'
+            '    directory: "/web"\n'
+            '    target-branch: "develop"\n'
+            "    schedule:\n"
+            '      interval: "weekly"\n'
+            '      day: "thursday"\n'
+            '      time: "09:00"\n'
+            '      timezone: "Asia/Seoul"\n'
+            "    open-pull-requests-limit: 3\n"
+            "    commit-message:\n"
+            '      prefix: "chore(deps)"\n'
+            "    groups:\n"
+            "      minor-and-patch:\n"
+            "        patterns:\n"
+            '          - "*"\n'
+            "        update-types:\n"
+            '          - "minor"\n'
+            '          - "patch"\n'
+        )
+
+        def write_extended_dep(d: pathlib.Path) -> None:
+            (d / ".github" / "dependabot.yml").write_text(extended_dep, encoding="utf-8")
+
+        def mutate_extended(d: pathlib.Path, old: str, new: str) -> None:
+            write_extended_dep(d)
+            replace_in(d / ".github" / "dependabot.yml", old, new, 1)
+
+        expect_pass("pos_dependabot_extended_allowlist", write_extended_dep)
+        expect_fail(
+            "neg_dependabot_update_types_major",
+            lambda d: mutate_extended(d, '- "minor"', '- "major"'),
+            "update-types",
+        )
+        expect_fail(
+            "neg_dependabot_timezone_utc",
+            lambda d: mutate_extended(d, 'timezone: "Asia/Seoul"', 'timezone: "UTC"'),
+            "schedule.timezone",
+        )
+        expect_fail(
+            "neg_dependabot_time_not_two_digit",
+            lambda d: mutate_extended(d, 'time: "09:00"', 'time: "9:00"'),
+            "schedule.time",
+        )
+        expect_fail(
+            "neg_dependabot_day_uppercase",
+            lambda d: mutate_extended(d, 'day: "thursday"', 'day: "Thursday"'),
+            "schedule.day",
+        )
+        expect_fail(
+            "neg_dependabot_ignore_bad_dependency",
+            lambda d: mutate_extended(d, 'dependency-name: "klaw-*"', 'dependency-name: "other-*"'),
+            "ignore.dependency-name",
+        )
+        expect_fail(
+            "neg_dependabot_ignore_extra_key",
+            lambda d: mutate_extended(
+                d,
+                '      - dependency-name: "klaw-*"\n',
+                '      - dependency-name: "klaw-*"\n        versions: ">=1"\n',
+            ),
+            "ignore` item",
+        )
+        expect_fail(
+            "neg_dependabot_unknown_schedule_key",
+            lambda d: mutate_extended(
+                d,
+                '      timezone: "Asia/Seoul"\n',
+                '      timezone: "Asia/Seoul"\n      cron: "* * * * *"\n',
+            ),
+            "schedule",
+        )
+        expect_fail(
+            "neg_dependabot_unknown_group_key",
+            lambda d: mutate_extended(
+                d,
+                "      minor-and-patch:\n",
+                "      minor-and-patch:\n        exclude-patterns:\n          - \"foo\"\n",
+            ),
+            "unsupported key",
+        )
+        expect_fail(
+            "neg_dependabot_unquoted_indicator_scalar",
+            lambda d: mutate_extended(d, '          - "*"\n', "          - *\n"),
+            "YAML indicator",
+        )
+        expect_fail(
+            "neg_dependabot_unquoted_alias_scalar",
+            lambda d: mutate_extended(d, '          - "*"\n', "          - *foo\n"),
+            "YAML indicator",
+        )
+        expect_pass(
+            "pos_dependabot_unquoted_trailing_wildcard_ignore",
+            lambda d: mutate_extended(
+                d,
+                '      - dependency-name: "klaw-*"\n',
+                "      - dependency-name: klaw-*\n",
+            ),
         )
 
         # 13-18: Node engine / .nvmrc / setup-node contract
