@@ -46,7 +46,7 @@ jobs:
         with:
           toolchain: 1.100.1
       - name: Install klaw-gov
-        run: cargo install --git https://github.com/klaw-lean4/klaw-spec --rev c3d4d3521aa9b26d8e597cef04b189bb89ed470d klaw-gov --locked # v0.1.0
+        run: cargo install --git https://github.com/klaw-lean4/klaw-spec --rev de719ef465d8d0d466fb1276718f18b3e612c72c klaw-gov --locked
       - name: Commit check
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
