@@ -313,6 +313,10 @@ def _unquote_scalar(raw: str, where: str) -> str:
         return s[1:-1].replace("''", "'")
     if s[-1] in ('"', "'"):
         raise YamlSubsetError(f"{where}: stray quote in scalar {raw!r}")
+    if s[0] in "&*!|>%@`":
+        raise YamlSubsetError(
+            f"{where}: YAML indicator {s[0]!r} is forbidden in unquoted scalar {raw!r}"
+        )
     return s
 
 
@@ -1515,6 +1519,24 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "      minor-and-patch:\n        exclude-patterns:\n          - \"foo\"\n",
             ),
             "unsupported key",
+        )
+        expect_fail(
+            "neg_dependabot_unquoted_indicator_scalar",
+            lambda d: mutate_extended(d, '          - "*"\n', "          - *\n"),
+            "YAML indicator",
+        )
+        expect_fail(
+            "neg_dependabot_unquoted_alias_scalar",
+            lambda d: mutate_extended(d, '          - "*"\n', "          - *foo\n"),
+            "YAML indicator",
+        )
+        expect_pass(
+            "pos_dependabot_unquoted_trailing_wildcard_ignore",
+            lambda d: mutate_extended(
+                d,
+                '      - dependency-name: "klaw-*"\n',
+                "      - dependency-name: klaw-*\n",
+            ),
         )
 
         # 13-18: Node engine / .nvmrc / setup-node contract
