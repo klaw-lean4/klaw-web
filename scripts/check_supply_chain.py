@@ -24,10 +24,13 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `.github/actions/`) pins the same exact `node-version` (no `node-version-file`
    in block or flow mappings), and the root package entry of
    `web/package-lock.json` matches `engines`.
-4. Governance binary contract (#50): `.github/workflows/*.{yml,yaml}` must install
-   `klaw-gov` as a standalone simple `cargo install` command pinned to
+4. Governance binary contract (#50, #53): `.github/workflows/ci.yml` must install
+   `klaw-gov` in a reachable step of the `governance` job as a standalone simple
+   `cargo install` command pinned to
    `--locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov`
-   (no `--tag`/`--branch` or shell control-operator bypasses), and `SPEC.md` must
+   (no `--tag`/`--branch` or shell control-operator bypasses; heredoc bodies and
+   `if: false` jobs/steps do not satisfy the gate), malformed `klaw-gov` install
+   lines anywhere in workflows/actions are rejected, and `SPEC.md` must
    document the same `klaw-lean4/klaw-spec@v2.0.0` (`279ada60fc04653824f82a2191eab00d3f2f5e2d`) baseline.
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
@@ -1166,13 +1169,78 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
     return version
 
 
+def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
+    """Return `(delimiter, strip_tabs)` pairs for heredocs opened on a shell line (#53)."""
+    out: list[tuple[str, bool]] = []
+    i = 0
+    n = len(shell_line)
+    quote: str | None = None
+    while i < n:
+        ch = shell_line[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or shell_line[i - 1].isspace()):
+            break
+        if shell_line.startswith("<<<", i):
+            i += 3
+            continue
+        if shell_line.startswith("<<", i) and (i == 0 or shell_line[i - 1] != "<"):
+            j = i + 2
+            strip_tabs = False
+            if j < n and shell_line[j] == "-":
+                strip_tabs = True
+                j += 1
+            while j < n and shell_line[j] in " \t":
+                j += 1
+            delim = ""
+            if j < n and shell_line[j] in ("'", '"'):
+                q = shell_line[j]
+                k = shell_line.find(q, j + 1)
+                if k > j + 1:
+                    delim = shell_line[j + 1:k]
+                    j = k + 1
+            elif j < n and shell_line[j] == "\\":
+                m = re.match(r"\\([A-Za-z_][A-Za-z0-9_.-]*)", shell_line[j:])
+                if m:
+                    delim = m.group(1)
+                    j += len(m.group(0))
+            elif j < n:
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_.-]*", shell_line[j:])
+                if m:
+                    delim = m.group(0)
+                    j += len(delim)
+            if delim:
+                out.append((delim, strip_tabs))
+            i = j if j > i else i + 2
+            continue
+        i += 1
+    return out
+
+
 def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> list[tuple[int, str]]:
-    """Extract `(lineno, shell_line)` entries from every `run:` step in a workflow/action YAML file."""
+    """Extract `(lineno, shell_line)` entries from every `run:` step in a workflow/action YAML file.
+
+    Heredoc bodies (and their delimiter lines) inside `run: |` blocks are excluded (#53).
+    """
     out: list[tuple[int, str]] = []
     lines = raw.splitlines()
     in_run_block = False
     run_parent_indent = -1
     run_content_indent: int | None = None
+    heredoc_queue: list[tuple[str, bool]] = []
     in_other_block = False
     other_parent_indent = -1
     other_content_indent: int | None = None
@@ -1187,15 +1255,27 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
             if run_content_indent is None:
                 if indent > run_parent_indent:
                     run_content_indent = indent
-                    out.append((lineno, line[run_content_indent:]))
+                    shell_line = line[run_content_indent:]
+                    out.append((lineno, shell_line))
+                    heredoc_queue.extend(_heredoc_delimiters(shell_line))
                     continue
                 in_run_block = False
+                heredoc_queue = []
             elif indent >= run_content_indent:
-                out.append((lineno, line[run_content_indent:]))
+                shell_line = line[run_content_indent:]
+                if heredoc_queue:
+                    delim, strip_tabs = heredoc_queue[0]
+                    candidate = shell_line.lstrip("\t") if strip_tabs else shell_line
+                    if candidate.rstrip() == delim:
+                        heredoc_queue.pop(0)
+                    continue
+                out.append((lineno, shell_line))
+                heredoc_queue.extend(_heredoc_delimiters(shell_line))
                 continue
             else:
                 in_run_block = False
                 run_content_indent = None
+                heredoc_queue = []
 
         stripped = strip_yaml_comment(line).rstrip()
         if not stripped.strip():
@@ -1236,6 +1316,7 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
                 in_run_block = True
                 run_parent_indent = parent_indent
                 run_content_indent = None
+                heredoc_queue = []
             else:
                 out.append((lineno, _unquote_uses(raw_val) if raw_val else ""))
             continue
@@ -1391,17 +1472,23 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
             scan_files.append((p.relative_to(root).as_posix(), p))
 
     install_steps = 0
+    ci_rel = ".github/workflows/ci.yml"
     for rel, path in scan_files:
         raw = path.read_text(encoding="utf-8")
-        for lineno, shell_line in _collect_workflow_run_shell_lines(raw, rel, errors):
+        run_lines = _collect_workflow_run_shell_lines(raw, rel, errors)
+        governance_lines = (
+            _collect_klaw_gov_governance_run_lines(raw, run_lines) if rel == ci_rel else set()
+        )
+        for lineno, shell_line in run_lines:
             if _validate_klaw_gov_install_line(f"{rel}:{lineno}", shell_line, errors):
-                install_steps += 1
+                if lineno in governance_lines:
+                    install_steps += 1
 
     if install_steps == 0:
         errors.append(
-            ".github/workflows: no valid `cargo install --locked --force --git "
+            f"{ci_rel}: governance job has no reachable valid `cargo install --locked --force --git "
             f"{PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} klaw-gov` step found "
-            "(governance pin gate vacuous; #50, INV-03)"
+            "(governance pin gate vacuous; #50, #53, INV-03)"
         )
 
     spec_path = root / "SPEC.md"
@@ -1436,6 +1523,175 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
             )
 
     return PINNED_KLAW_GOV_REV
+
+
+def _is_static_false_if(raw_value: str) -> bool:
+    """True when a GitHub Actions `if:` value is statically false (never runs; #53)."""
+    value = _unquote_uses(_strip_node_props(raw_value.strip()))
+    if value.startswith("${{") and value.endswith("}}"):
+        value = value[3:-2].strip()
+    return value.lower() == "false"
+
+
+def _parse_workflow_steps(
+    raw_lines: list[str],
+    code_lines: list[tuple[int, str]],
+    steps_lineno: int,
+    steps_indent: int,
+    job_end_lineno: int,
+) -> list[dict[str, Any]]:
+    """Parse step spans (start/end line numbers, statically disabled flag) under a `steps:` key (#53)."""
+    steps: list[dict[str, Any]] = []
+    dash_indent: int | None = None
+    cur: dict[str, Any] | None = None
+    for lineno, text in code_lines:
+        if lineno <= steps_lineno or lineno > job_end_lineno:
+            continue
+        indent = len(text) - len(text.lstrip(" "))
+        if indent <= steps_indent:
+            break
+        stripped = text.strip()
+        if dash_indent is None:
+            if not (stripped == "-" or stripped.startswith("- ")):
+                continue
+            dash_indent = indent
+        if indent == dash_indent and (stripped == "-" or stripped.startswith("- ")):
+            cur = {"start": lineno, "end": lineno, "map_indent": None, "disabled": False}
+            rest = stripped[1:].strip()
+            if rest.startswith("{"):
+                flow = _parse_flow_mapping(rest)
+                if flow is not None and "if" in flow and _is_static_false_if(flow["if"]):
+                    cur["disabled"] = True
+            elif rest:
+                cur["map_indent"] = indent + 2
+                km = re.match(r"^(?:\"([^\"]*)\"|'([^']*)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$", rest)
+                if km:
+                    key = km.group(1) if km.group(1) is not None else (
+                        km.group(2) if km.group(2) is not None else km.group(3)
+                    )
+                    if key == "if" and _is_static_false_if(km.group(4)):
+                        cur["disabled"] = True
+            steps.append(cur)
+            continue
+        if cur is None:
+            continue
+        if cur["map_indent"] is None:
+            cur["map_indent"] = indent
+        if indent == cur["map_indent"]:
+            km = re.match(r"^(?:\"([^\"]*)\"|'([^']*)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$", stripped)
+            if km:
+                key = km.group(1) if km.group(1) is not None else (
+                    km.group(2) if km.group(2) is not None else km.group(3)
+                )
+                if key == "if" and _is_static_false_if(km.group(4)):
+                    cur["disabled"] = True
+
+    for i, step in enumerate(steps):
+        limit = steps[i + 1]["start"] - 1 if i + 1 < len(steps) else job_end_lineno
+        end = step["start"]
+        for lineno in range(step["start"] + 1, limit + 1):
+            line = raw_lines[lineno - 1]
+            if not line.strip():
+                continue
+            if len(line) - len(line.lstrip(" ")) <= dash_indent:  # type: ignore[operator]
+                break
+            end = lineno
+        step["end"] = end
+    return steps
+
+
+def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
+    """Best-effort structural view of the top-level `jobs:` block in a workflow (#53)."""
+    raw_lines = raw.splitlines()
+    code_lines = _workflow_code_lines(raw)
+    jobs_lineno: int | None = None
+    for lineno, text in code_lines:
+        if len(text) - len(text.lstrip(" ")) == 0 and re.match(r"^['\"]?jobs['\"]?\s*:\s*$", text.strip()):
+            jobs_lineno = lineno
+            break
+    if jobs_lineno is None:
+        return []
+    jobs_end = len(raw_lines)
+    for lineno, text in code_lines:
+        if lineno > jobs_lineno and len(text) - len(text.lstrip(" ")) == 0:
+            jobs_end = lineno - 1
+            break
+
+    entries: list[tuple[str, int, str]] = []
+    job_indent: int | None = None
+    for lineno, text in code_lines:
+        if lineno <= jobs_lineno or lineno > jobs_end:
+            continue
+        indent = len(text) - len(text.lstrip(" "))
+        if indent == 0:
+            break
+        if job_indent is None:
+            job_indent = indent
+        if indent < job_indent:
+            break
+        if indent == job_indent:
+            m = re.match(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$", text.strip())
+            if m:
+                name = m.group(1) if m.group(1) is not None else (
+                    m.group(2) if m.group(2) is not None else m.group(3)
+                )
+                entries.append((name, lineno, m.group(4).strip()))
+
+    jobs: list[dict[str, Any]] = []
+    for i, (name, start, tail) in enumerate(entries):
+        end = entries[i + 1][1] - 1 if i + 1 < len(entries) else jobs_end
+        body = [(ln, text) for ln, text in code_lines if start < ln <= end]
+        job: dict[str, Any] = {"name": name, "start": start, "end": end, "disabled": False, "steps": []}
+        if tail.startswith("{"):
+            flow = _parse_flow_mapping(tail)
+            if flow is not None and "if" in flow and _is_static_false_if(flow["if"]):
+                job["disabled"] = True
+            jobs.append(job)
+            continue
+        if not body:
+            jobs.append(job)
+            continue
+        prop_indent = min(len(text) - len(text.lstrip(" ")) for _, text in body)
+        steps_lineno: int | None = None
+        for lineno, text in body:
+            indent = len(text) - len(text.lstrip(" "))
+            if indent != prop_indent:
+                continue
+            stripped = text.strip()
+            if stripped == "-" or stripped.startswith("- "):
+                continue
+            m = re.match(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$", stripped)
+            if not m:
+                continue
+            key = m.group(1) if m.group(1) is not None else (
+                m.group(2) if m.group(2) is not None else m.group(3)
+            )
+            val = m.group(4).strip()
+            if key == "if" and _is_static_false_if(val):
+                job["disabled"] = True
+            elif key == "steps" and val == "":
+                steps_lineno = lineno
+        if steps_lineno is not None:
+            job["steps"] = _parse_workflow_steps(raw_lines, code_lines, steps_lineno, prop_indent, end)
+        jobs.append(job)
+    return jobs
+
+
+def _collect_klaw_gov_governance_run_lines(
+    raw: str, run_lines: list[tuple[int, str]]
+) -> set[int]:
+    """Run-line numbers belonging to reachable `governance` job steps in ci.yml (#53)."""
+    scoped: set[int] = set()
+    for job in _parse_workflow_jobs(raw):
+        if job["name"] != "governance" or job["disabled"]:
+            continue
+        for step in job["steps"]:
+            if step["disabled"]:
+                continue
+            for lineno, _ in run_lines:
+                if step["start"] <= lineno <= step["end"]:
+                    scoped.add(lineno)
+    return scoped
 
 
 def check_root(root: pathlib.Path) -> list[str]:
@@ -2039,6 +2295,164 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "      - name: Block step with flow with\n"
                 f"        uses: actions/setup-node@{setup_node_sha} # v4\n"
                 f"        with: {{node-version: {seed_version}}}\n",
+            ),
+        )
+
+        # klaw-gov install gate scope: ci.yml governance job reachable step only;
+        # decoy workflows, heredoc bodies, and `if: false` text excluded (#53 item 2, INV-03/INV-10).
+        def governance_install_step_info(raw: str) -> tuple[int, int, str]:
+            """Locate the reachable governance step running the pinned klaw-gov install (#53)."""
+            run_lines = _collect_workflow_run_shell_lines(raw, ci_rel, [])
+            for job in _parse_workflow_jobs(raw):
+                if job["name"] != "governance" or job["disabled"]:
+                    continue
+                for step in job["steps"]:
+                    if step["disabled"]:
+                        continue
+                    for ln, line in run_lines:
+                        if step["start"] <= ln <= step["end"] and _validate_klaw_gov_install_line(
+                            f"{ci_rel}:{ln}", line, []
+                        ):
+                            return step["start"], step["end"], line
+            raise AssertionError(
+                "self-test seed missing: reachable governance klaw-gov install step in ci.yml"
+            )
+
+        def replace_gov_install_step(d: pathlib.Path, template: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            start, end, cmd = governance_install_step_info(raw)
+            lines = raw.splitlines(keepends=True)
+            block = template.replace("{cmd}", cmd)
+            path.write_text("".join(lines[: start - 1]) + block + "".join(lines[end:]), encoding="utf-8")
+
+        def drop_gov_install_step(d: pathlib.Path) -> None:
+            replace_gov_install_step(
+                d, "      - name: Install klaw-gov\n        run: echo skip\n"
+            )
+
+        def disable_governance_job(d: pathlib.Path) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            for job in _parse_workflow_jobs(raw):
+                if job["name"] == "governance":
+                    lines = raw.splitlines(keepends=True)
+                    lines.insert(job["start"], "    if: false\n")
+                    path.write_text("".join(lines), encoding="utf-8")
+                    return
+            raise AssertionError("self-test seed missing: governance job in ci.yml")
+
+        def move_gov_install_to_check_job(d: pathlib.Path) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            start, end, cmd = governance_install_step_info(raw)
+            lines = raw.splitlines(keepends=True)
+            raw = (
+                "".join(lines[: start - 1])
+                + "      - name: Install klaw-gov\n        run: echo skip\n"
+                + "".join(lines[end:])
+            )
+            anchor = (
+                "      - name: Check guide consistency and mechanical invariants\n"
+                "        run: python3 scripts/check_guide.py\n"
+            )
+            if anchor not in raw:
+                raise AssertionError("self-test seed missing: check job anchor in ci.yml")
+            raw = raw.replace(
+                anchor,
+                anchor + f"      - name: Install klaw-gov in check job\n        run: {cmd}\n",
+                1,
+            )
+            path.write_text(raw, encoding="utf-8")
+
+        gov_install = (
+            f"cargo install --locked --force --git {PINNED_KLAW_GOV_REPO} "
+            f"--rev {PINNED_KLAW_GOV_REV} klaw-gov"
+        )
+
+        def write_decoy_workflow(d: pathlib.Path, job_if_line: str) -> None:
+            (d / ".github" / "workflows" / "decoy.yml").write_text(
+                "name: Decoy\n"
+                "on: push\n"
+                "jobs:\n"
+                "  decoy:\n"
+                f"{job_if_line}"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                f"      - run: {gov_install}\n",
+                encoding="utf-8",
+            )
+
+        expect_fail(
+            "neg_klaw_gov_decoy_disabled_job",
+            lambda d: (drop_gov_install_step(d), write_decoy_workflow(d, "    if: false\n")),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_decoy_enabled_job",
+            lambda d: (drop_gov_install_step(d), write_decoy_workflow(d, "")),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<'EOF' > /tmp/note.txt\n"
+                "          {cmd}\n"
+                "          EOF\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_disabled_step",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: false\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_expression_false_step",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ false }}\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_disabled_governance_job",
+            disable_governance_job,
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_install_outside_governance_job",
+            move_gov_install_to_check_job,
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_heredoc_doc_ignored",
+            lambda d: append_wf(
+                d,
+                "      - name: Document legacy install command\n"
+                "        run: |\n"
+                "          cat <<'EOF' > /tmp/legacy-install.txt\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          EOF\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_disabled_step_ignored",
+            lambda d: append_wf(
+                d,
+                "      - name: Disabled diagnostic step\n"
+                "        if: false\n"
+                "        run: echo disabled\n",
             ),
         )
         expect_pass(
