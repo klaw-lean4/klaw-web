@@ -32,7 +32,9 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
-and prove valid additions still pass.
+and prove valid additions still pass. The `klaw-gov` install self-test seeds are
+located and mutated at token level from the live workflow, so equivalent
+`--git=`/`--rev=` reformatting or flag reordering keeps every control effective (#53).
 """
 
 from __future__ import annotations
@@ -1378,6 +1380,29 @@ def _validate_klaw_gov_install_line(where: str, shell_line: str, errors: list[st
     return ok
 
 
+def _find_klaw_gov_install_shell_line(raw: str, rel: str) -> tuple[int, str]:
+    """Locate the single validated `cargo install ... klaw-gov` shell line in a workflow (#53).
+
+    Discovery reuses `_collect_workflow_run_shell_lines` and `_validate_klaw_gov_install_line`
+    so self-test seed mutation never depends on literal flag order or `--flag=value` spelling.
+    """
+    matches: list[tuple[int, str]] = []
+    candidate_errors: list[str] = []
+    for lineno, shell_line in _collect_workflow_run_shell_lines(raw, rel, []):
+        line_errors: list[str] = []
+        if _validate_klaw_gov_install_line(f"{rel}:{lineno}", shell_line, line_errors):
+            matches.append((lineno, shell_line))
+        else:
+            candidate_errors.extend(line_errors)
+    if len(matches) != 1:
+        detail = f"; validator errors: {candidate_errors}" if candidate_errors else ""
+        raise AssertionError(
+            f"mutation seed not found in {rel}: expected exactly 1 valid `cargo install ... klaw-gov` "
+            f"shell line, found {len(matches)}{detail}"
+        )
+    return matches[0]
+
+
 def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
     """Enforce `klaw-gov` `--rev`/`--locked`/`--force` CI pin and `SPEC.md` baseline parity (#50)."""
     wf_dir = root / ".github" / "workflows"
@@ -2051,95 +2076,206 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             ),
         )
 
-        # klaw-gov rev/--locked/--force & SPEC.md contract controls (#50, INV-03/INV-08/INV-10)
-        gov_install_line = (
-            f"cargo install --locked --force --git {PINNED_KLAW_GOV_REPO} "
-            f"--rev {PINNED_KLAW_GOV_REV} klaw-gov"
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_install",
-            lambda d: replace_in(d / ci_rel, f"        run: {gov_install_line}\n", "        run: echo skip\n", 1),
-            "governance pin gate vacuous",
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_force",
-            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --locked ", 1),
-            "must include `--force`",
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_locked",
-            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --force ", 1),
-            "must include `--locked`",
-        )
-        expect_fail(
-            "neg_klaw_gov_wrong_rev",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--rev {PINNED_KLAW_GOV_REV}",
-                "--rev 2670d2956ed19b6203a64683e5bc88a574944634",
-                1,
+        # klaw-gov rev/--locked/--force & SPEC.md contract controls (#50, INV-03/INV-08/INV-10;
+        # token-level seed mutation from the live ci.yml install line, #53)
+        def mutate_gov_install(
+            d: pathlib.Path,
+            mutate: Callable[[list[str]], list[str] | str],
+        ) -> None:
+            """Rewrite the validated klaw-gov install shell line via token-level mutation (#53)."""
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            lineno, shell_line = _find_klaw_gov_install_shell_line(raw, ci_rel)
+            lines = raw.splitlines(keepends=True)
+            raw_line = lines[lineno - 1]
+            idx = raw_line.rfind(shell_line)
+            if idx < 0:
+                raise AssertionError(
+                    f"mutation seed not found in {ci_rel}: line {lineno} does not contain parsed shell text"
+                )
+            tokens = shlex.split(shell_line, comments=True)
+            mutated = mutate(tokens)
+            new_shell = shlex.join(mutated) if isinstance(mutated, list) else mutated
+            lines[lineno - 1] = raw_line[:idx] + new_shell + raw_line[idx + len(shell_line):]
+            path.write_text("".join(lines), encoding="utf-8")
+
+        def _drop_gov_flag(tokens: list[str], flag: str) -> list[str]:
+            if tokens.count(flag) != 1:
+                raise AssertionError(f"mutation seed missing flag {flag!r}: {tokens!r}")
+            return [tok for tok in tokens if tok != flag]
+
+        def _replace_gov_flag_value(tokens: list[str], flag: str, new_flag: str, new_value: str) -> list[str]:
+            out: list[str] = []
+            replaced = 0
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == flag:
+                    if i + 1 >= len(tokens):
+                        raise AssertionError(f"mutation seed flag {flag!r} missing value: {tokens!r}")
+                    out.extend([new_flag, new_value])
+                    i += 2
+                    replaced += 1
+                elif tok.startswith(flag + "="):
+                    out.append(f"{new_flag}={new_value}")
+                    i += 1
+                    replaced += 1
+                else:
+                    out.append(tok)
+                    i += 1
+            if replaced != 1:
+                raise AssertionError(f"mutation seed expected exactly 1 {flag!r} flag, found {replaced}: {tokens!r}")
+            return out
+
+        def _reorder_gov_tokens(tokens: list[str]) -> list[str]:
+            alternatives = [
+                [
+                    "cargo",
+                    "install",
+                    "klaw-gov",
+                    f"--git={PINNED_KLAW_GOV_REPO}",
+                    f"--rev={PINNED_KLAW_GOV_REV}",
+                    "--locked",
+                    "--force",
+                ],
+                [
+                    "cargo",
+                    "install",
+                    "--locked",
+                    "--force",
+                    "klaw-gov",
+                    f"--rev={PINNED_KLAW_GOV_REV}",
+                    f"--git={PINNED_KLAW_GOV_REPO}",
+                ],
+            ]
+            for alt in alternatives:
+                if alt != tokens:
+                    return alt
+            raise AssertionError(f"mutation seed has no distinct equivalent reordering: {tokens!r}")
+
+        gov_cases: list[tuple[str, Callable[[pathlib.Path], None], str]] = [
+            (
+                "neg_klaw_gov_missing_install",
+                lambda d: mutate_gov_install(d, lambda _toks: "echo skip"),
+                "governance pin gate vacuous",
             ),
-            f"must pin exact `--rev {PINNED_KLAW_GOV_REV}`",
-        )
-        expect_fail(
-            "neg_klaw_gov_tag_instead_of_rev",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--rev {PINNED_KLAW_GOV_REV}",
-                f"--tag {PINNED_KLAW_GOV_TAG}",
-                1,
+            (
+                "neg_klaw_gov_missing_force",
+                lambda d: mutate_gov_install(d, lambda toks: _drop_gov_flag(toks, "--force")),
+                "must include `--force`",
             ),
-            "not `--tag`",
-        )
-        expect_fail(
-            "neg_klaw_gov_or_true_bypass",
-            lambda d: replace_in(d / ci_rel, gov_install_line, f"{gov_install_line} || true", 1),
-            "standalone simple command",
-        )
-        expect_fail(
-            "neg_klaw_gov_echo_spoof",
-            lambda d: replace_in(d / ci_rel, gov_install_line, f'echo "{gov_install_line}"', 1),
-            "must invoke `cargo install` directly",
-        )
-        expect_fail(
-            "neg_klaw_gov_wrong_repo",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--git {PINNED_KLAW_GOV_REPO}",
-                "--git https://github.com/example/klaw-spec",
-                1,
+            (
+                "neg_klaw_gov_missing_locked",
+                lambda d: mutate_gov_install(d, lambda toks: _drop_gov_flag(toks, "--locked")),
+                "must include `--locked`",
             ),
-            f"must pin `--git {PINNED_KLAW_GOV_REPO}`",
-        )
-        expect_fail(
-            "neg_spec_md_stale_v0_1_0",
-            lambda d: replace_in(
-                d / "SPEC.md",
-                f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` (`{PINNED_KLAW_GOV_REV}`)",
-                "`klaw-lean4/klaw-spec@v0.1.0`",
-                1,
+            (
+                "neg_klaw_gov_wrong_rev",
+                lambda d: mutate_gov_install(
+                    d,
+                    lambda toks: _replace_gov_flag_value(
+                        toks, "--rev", "--rev", "2670d2956ed19b6203a64683e5bc88a574944634"
+                    ),
+                ),
+                f"must pin exact `--rev {PINNED_KLAW_GOV_REV}`",
             ),
-            "SPEC.md",
-        )
-        expect_fail(
-            "neg_spec_md_rev_drift",
-            lambda d: replace_in(
-                d / "SPEC.md",
-                PINNED_KLAW_GOV_REV,
-                "2670d2956ed19b6203a64683e5bc88a574944634",
-                1,
+            (
+                "neg_klaw_gov_tag_instead_of_rev",
+                lambda d: mutate_gov_install(
+                    d, lambda toks: _replace_gov_flag_value(toks, "--rev", "--tag", PINNED_KLAW_GOV_TAG)
+                ),
+                "not `--tag",
             ),
-            "SPEC.md",
-        )
+            (
+                "neg_klaw_gov_or_true_bypass",
+                lambda d: mutate_gov_install(d, lambda toks: shlex.join(toks) + " || true"),
+                "standalone simple command",
+            ),
+            (
+                "neg_klaw_gov_echo_spoof",
+                lambda d: mutate_gov_install(d, lambda toks: f'echo "{shlex.join(toks)}"'),
+                "must invoke `cargo install` directly",
+            ),
+            (
+                "neg_klaw_gov_wrong_repo",
+                lambda d: mutate_gov_install(
+                    d,
+                    lambda toks: _replace_gov_flag_value(
+                        toks, "--git", "--git", "https://github.com/example/klaw-spec"
+                    ),
+                ),
+                f"must pin `--git {PINNED_KLAW_GOV_REPO}`",
+            ),
+            (
+                "neg_spec_md_stale_v0_1_0",
+                lambda d: replace_in(
+                    d / "SPEC.md",
+                    f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` (`{PINNED_KLAW_GOV_REV}`)",
+                    "`klaw-lean4/klaw-spec@v0.1.0`",
+                    1,
+                ),
+                "SPEC.md",
+            ),
+            (
+                "neg_spec_md_rev_drift",
+                lambda d: replace_in(
+                    d / "SPEC.md",
+                    PINNED_KLAW_GOV_REV,
+                    "2670d2956ed19b6203a64683e5bc88a574944634",
+                    1,
+                ),
+                "SPEC.md",
+            ),
+        ]
+        for case, mutate, expect in gov_cases:
+            expect_fail(case, mutate, expect)
         expect_pass(
             "pos_klaw_gov_reordered_flags",
-            lambda d: replace_in(
-                d / ci_rel,
-                gov_install_line,
-                f"cargo install klaw-gov --git {PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} --locked --force",
-                1,
-            ),
+            lambda d: mutate_gov_install(d, _reorder_gov_tokens),
         )
+
+        # INV-10 regression control (#53): equivalent `--git=`/`--rev=` reformatting of the live
+        # ci.yml install line must not break seed discovery (previously 9 `mutation seed not found`
+        # failures); every gov install negative control must still be killed on that base.
+        reformat_base = base / "pos_klaw_gov_reformatted_seed"
+        try:
+            shutil.copytree(pos_dir, reformat_base)
+            mutate_gov_install(reformat_base, _reorder_gov_tokens)
+            reformatted_raw = (reformat_base / ci_rel).read_text(encoding="utf-8")
+            _, reformatted_shell = _find_klaw_gov_install_shell_line(reformatted_raw, ci_rel)
+            if "--git=" not in reformatted_shell or "--rev=" not in reformatted_shell:
+                raise AssertionError(
+                    f"reformatted seed did not yield `--git=`/`--rev=` tokens: {reformatted_shell!r}"
+                )
+            reformatted_root_errs = check_root(reformat_base)
+            if reformatted_root_errs:
+                raise AssertionError(f"equivalent reformatted install line must pass: {reformatted_root_errs}")
+        except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+            failures.append(f"self-test positive control `pos_klaw_gov_reformatted_seed` failed: {exc}")
+        else:
+            for case, mutate, expect in gov_cases:
+                if not case.startswith("neg_klaw_gov_"):
+                    continue
+                reformat_case = base / f"reformat_{case}"
+                try:
+                    shutil.copytree(reformat_base, reformat_case)
+                    mutate(reformat_case)
+                except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` mutation failed: {exc}"
+                    )
+                    continue
+                errs = check_root(reformat_case)
+                if not errs:
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` unexpectedly passed"
+                    )
+                elif not any(expect in e for e in errs):
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` failed without expected error "
+                        f"{expect!r}: {errs}"
+                    )
+            counts["positive"] += 1
 
     return failures, counts["negative"], counts["positive"]
 
