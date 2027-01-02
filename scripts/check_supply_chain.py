@@ -28,8 +28,10 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `klaw-gov` in a reachable step of the `governance` job as a standalone simple
    `cargo install` command pinned to
    `--locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov`
-   (no `--tag`/`--branch` or shell control-operator bypasses; heredoc bodies and
-   `if: false` jobs/steps do not satisfy the gate), malformed `klaw-gov` install
+   (no `--tag`/`--branch` or shell control-operator bypasses; heredoc bodies,
+   `if: false` jobs/steps, statically dead shell regions, trigger filters that
+   exclude `develop` push/pull_request runs, and jobs skipped via a disabled
+   `needs:` dependency do not satisfy the gate), malformed `klaw-gov` install
    lines anywhere in workflows/actions are rejected, and `SPEC.md` must
    document the same `klaw-lean4/klaw-spec@v2.0.0` (`279ada60fc04653824f82a2191eab00d3f2f5e2d`) baseline.
 
@@ -1205,6 +1207,89 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
     return version
 
 
+def _decode_ansi_c_quoted(s: str, i: int) -> tuple[str, int]:
+    """Decode a bash `$'…'` body starting just after the opening quote (#55).
+
+    Returns `(decoded, index_after_closing_quote)`; an unterminated body decodes
+    to end of string. ANSI-C escapes (`\\xHH`, octal, `\\uHHHH`, `\\cX`, simple
+    escapes) are resolved; unknown escapes keep their backslash, as bash does.
+    """
+    simple = {
+        "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+        "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+    }
+    out: list[str] = []
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            return "".join(out), i + 1
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\")
+            i += 1
+            break
+        nxt = s[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "x":
+            j = i + 2
+            while j < n and j < i + 4 and s[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j == i + 2:
+                out.append("\\x")
+                i += 2
+            else:
+                out.append(chr(int(s[i + 2 : j], 16)))
+                i = j
+        elif nxt in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and s[j] in "01234567":
+                j += 1
+            out.append(chr(int(s[i + 1 : j], 8) & 0xFF))
+            i = j
+        elif nxt in ("u", "U"):
+            width = 4 if nxt == "u" else 8
+            digits = s[i + 2 : i + 2 + width]
+            if len(digits) == width and all(c in "0123456789abcdefABCDEF" for c in digits):
+                try:
+                    out.append(chr(int(digits, 16)))
+                except ValueError:
+                    out.append("\\" + nxt + digits)
+                i += 2 + width
+            else:
+                out.append("\\" + nxt)
+                i += 2
+        elif nxt == "c" and i + 2 < n:
+            ctrl = s[i + 2]
+            out.append("\x7f" if ctrl == "?" else chr(ord(ctrl.upper()) & 0x1F))
+            i += 3
+        else:
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out), i
+
+
+def _scan_double_quoted_word(s: str, j: int) -> tuple[str, int]:
+    """Decode a shell double-quoted segment body starting just after the quote."""
+    out: list[str] = []
+    n = len(s)
+    while j < n and s[j] != '"':
+        if s[j] == "\\" and j + 1 < n and s[j + 1] in ('"', "\\", "$", "`"):
+            out.append(s[j + 1])
+            j += 2
+        else:
+            out.append(s[j])
+            j += 1
+    if j < n and s[j] == '"':
+        j += 1
+    return "".join(out), j
+
+
 def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
     """Return `(delimiter, strip_tabs)` pairs for heredocs opened on a shell line (#53, #55)."""
     out: list[tuple[str, bool]] = []
@@ -1223,6 +1308,10 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
             continue
         if ch == "\\":
             i += 2
+            continue
+        if ch == "$" and i + 1 < n and shell_line[i + 1] == "'":
+            # ANSI-C quoting: `\'` does not terminate the string (#55).
+            _, i = _decode_ansi_c_quoted(shell_line, i + 2)
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -1280,7 +1369,16 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
             saw_word = False
             while j < n and shell_line[j] not in " \t\r\n;&|()<>":
                 cj = shell_line[j]
-                if cj == "'":
+                if cj == "$" and j + 1 < n and shell_line[j + 1] in ("'", '"'):
+                    # `$'…'` (ANSI-C) / `$"…"` (locale) quoted delimiter segment:
+                    # bash applies quote removal, so the `$` is not literal (#55).
+                    saw_word = True
+                    if shell_line[j + 1] == "'":
+                        decoded, j = _decode_ansi_c_quoted(shell_line, j + 2)
+                    else:
+                        decoded, j = _scan_double_quoted_word(shell_line, j + 2)
+                    delim_parts.append(decoded)
+                elif cj == "'":
                     k = shell_line.find("'", j + 1)
                     if k < 0:
                         delim_parts.append(shell_line[j + 1 :])
@@ -1291,17 +1389,9 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
                     saw_word = True
                     j = k + 1
                 elif cj == '"':
-                    j += 1
                     saw_word = True
-                    while j < n and shell_line[j] != '"':
-                        if shell_line[j] == "\\" and j + 1 < n and shell_line[j + 1] in ('"', "\\", "$", "`"):
-                            delim_parts.append(shell_line[j + 1])
-                            j += 2
-                        else:
-                            delim_parts.append(shell_line[j])
-                            j += 1
-                    if j < n and shell_line[j] == '"':
-                        j += 1
+                    decoded, j = _scan_double_quoted_word(shell_line, j + 1)
+                    delim_parts.append(decoded)
                 elif cj == "\\":
                     if j + 1 < n:
                         delim_parts.append(shell_line[j + 1])
@@ -1625,6 +1715,33 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
     return PINNED_KLAW_GOV_REV
 
 
+def _yaml_double_quote_escape(s: str, i: int) -> tuple[str, int] | None:
+    """Decode one YAML double-quoted escape at `s[i] == '\\\\'` (#55).
+
+    Returns `(decoded, next_index)`, or None for an escape YAML does not define
+    (including `\\xXX` / `\\uXXXX` / `\\UXXXXXXXX` hex forms).
+    """
+    if i + 1 >= len(s):
+        return None
+    nxt = s[i + 1]
+    esc_map = {
+        "0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n",
+        "v": "\v", "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"',
+        "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029",
+    }
+    if nxt in esc_map:
+        return esc_map[nxt], i + 2
+    width = {"x": 2, "u": 4, "U": 8}.get(nxt)
+    if width is not None:
+        digits = s[i + 2 : i + 2 + width]
+        if len(digits) == width and re.fullmatch(r"[0-9a-fA-F]+", digits):
+            try:
+                return chr(int(digits, 16)), i + 2 + width
+            except ValueError:
+                return None
+    return None
+
+
 def _decode_yaml_if_scalar(raw_value: str) -> str:
     """Decode a single-line YAML scalar for `if:` into the GHA expression string."""
     s = _strip_node_props(raw_value.strip())
@@ -1635,16 +1752,11 @@ def _decode_yaml_if_scalar(raw_value: str) -> str:
         out: list[str] = []
         i = 0
         while i < len(inner):
-            if inner[i] == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
-                if nxt in esc_map:
-                    out.append(esc_map[nxt])
-                    i += 2
-                    continue
-                if nxt == "u" and i + 5 < len(inner) and re.fullmatch(r"[0-9a-fA-F]{4}", inner[i + 2 : i + 6]):
-                    out.append(chr(int(inner[i + 2 : i + 6], 16)))
-                    i += 6
+            if inner[i] == "\\":
+                decoded = _yaml_double_quote_escape(inner, i)
+                if decoded is not None:
+                    out.append(decoded[0])
+                    i = decoded[1]
                     continue
             out.append(inner[i])
             i += 1
@@ -1862,17 +1974,12 @@ def _consume_yaml_quoted_scalar(
                         escaped_newline = True
                         pos += 1
                         break
-                    nxt = s[pos + 1]
-                    esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
-                    if nxt in esc_map:
-                        cur_chars.append(esc_map[nxt])
-                        pos += 2
+                    decoded = _yaml_double_quote_escape(s, pos)
+                    if decoded is not None:
+                        cur_chars.append(decoded[0])
+                        pos = decoded[1]
                         continue
-                    if nxt == "u" and pos + 5 < n and re.fullmatch(r"[0-9a-fA-F]{4}", s[pos + 2 : pos + 6]):
-                        cur_chars.append(chr(int(s[pos + 2 : pos + 6], 16)))
-                        pos += 6
-                        continue
-                    cur_chars.append(nxt)
+                    cur_chars.append(s[pos + 1])
                     pos += 2
                     continue
                 if ch == '"':
@@ -2225,68 +2332,232 @@ def _parse_workflow_steps(
     return steps
 
 
-def _workflow_on_events(code_lines: list[tuple[int, str]], total_lines: int) -> set[str]:
-    """Extract top-level GitHub Actions `on:` trigger event names (#55)."""
-    events: set[str] = set()
-    on_lineno: int | None = None
-    on_tail = ""
+def _parse_trigger_value_list(raw: str) -> list[str]:
+    """Parse a trigger filter value (`[a, b]`, `a`, or quoted) into a list (#55)."""
+    s = _strip_node_props(raw.strip())
+    if s.startswith("[") and s.endswith("]"):
+        return [
+            _unquote_uses(_strip_node_props(item.strip()))
+            for item in _split_flow_items(s[1:-1])
+            if item.strip()
+        ]
+    if not s or s.lower() in ("null", "~"):
+        return []
+    return [_unquote_uses(s)]
+
+
+def _workflow_on_event_configs(
+    code_lines: list[tuple[int, str]], total_lines: int
+) -> dict[str, dict[str, Any] | None]:
+    """Top-level `on:` events with their filter configs (#55).
+
+    Maps event name to None (unfiltered) or a dict of filter key to value list.
+    Duplicate `on:` keys or duplicate event/filter keys yield an `__invalid__`
+    config so coverage fails closed.
+    """
     on_re = re.compile(r"^(?:'on'|\"on\"|on)\s*:\s*(.*)$")
-    for lineno, text in code_lines:
-        if len(text) - len(text.lstrip(" ")) != 0:
-            continue
-        m = on_re.match(text.strip())
-        if m:
-            on_lineno = lineno
-            on_tail = _strip_node_props(m.group(1).strip())
-            break
-    if on_lineno is None:
-        return events
+    on_entries = [
+        (lineno, _strip_node_props(m.group(1).strip()))
+        for lineno, text in code_lines
+        if len(text) - len(text.lstrip(" ")) == 0 and (m := on_re.match(text.strip()))
+    ]
+    if len(on_entries) != 1:
+        return {}
+    on_lineno, on_tail = on_entries[0]
+    configs: dict[str, dict[str, Any] | None] = {}
+
+    def add_event(name: str, config: dict[str, Any] | None) -> None:
+        if not name:
+            return
+        if name in configs:
+            configs[name] = {"__invalid__": []}
+        else:
+            configs[name] = config
+
+    def flow_config(raw: str) -> dict[str, Any] | None:
+        s = _strip_node_props(raw.strip())
+        if not s or s.lower() in ("null", "~"):
+            return None
+        if s.startswith("{"):
+            fmap = _parse_flow_mapping(s)
+            if fmap is None:
+                return {"__invalid__": []}
+            return {k: _parse_trigger_value_list(v) for k, v in fmap.items()}
+        return {"__invalid__": []}
+
     if on_tail:
         if on_tail.startswith("[") and on_tail.endswith("]"):
             for item in _split_flow_items(on_tail[1:-1]):
-                ev = _unquote_uses(_strip_node_props(item.strip()))
-                if ev:
-                    events.add(ev)
+                add_event(_unquote_uses(_strip_node_props(item.strip())), None)
         elif on_tail.startswith("{"):
-            fmap = _parse_flow_mapping(on_tail)
-            if fmap is not None:
-                events.update(fmap.keys())
+            for item in _split_flow_items(on_tail[1:-1]) if on_tail.endswith("}") else []:
+                kv = _split_flow_kv(item)
+                if kv is None:
+                    add_event(_unquote_uses(_strip_node_props(item.strip())), None)
+                else:
+                    add_event(kv[0], flow_config(kv[1]))
+            if not on_tail.endswith("}"):
+                return {}
         else:
-            ev = _unquote_uses(on_tail)
-            if ev:
-                events.add(ev)
-        return events
+            add_event(_unquote_uses(on_tail), None)
+        return configs
 
     on_end = total_lines
     for lineno, text in code_lines:
         if lineno > on_lineno and len(text) - len(text.lstrip(" ")) == 0:
             on_end = lineno - 1
             break
+    kv_re = re.compile(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$")
     child_indent: int | None = None
-    kv_re = re.compile(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:")
+    cur_event: str | None = None
+    config_indent: int | None = None
+    pending_key: str | None = None
     for lineno, text in code_lines:
         if lineno <= on_lineno or lineno > on_end:
             continue
         indent = len(text) - len(text.lstrip(" "))
         if indent == 0:
             break
+        stripped = text.strip()
         if child_indent is None:
             child_indent = indent
-        if indent != child_indent:
+        if indent == child_indent and (stripped == "-" or stripped.startswith("- ")):
+            add_event(_unquote_uses(_strip_node_props(stripped[1:].strip())), None)
+            cur_event = None
             continue
-        stripped = text.strip()
-        if stripped.startswith("- "):
-            ev = _unquote_uses(_strip_node_props(stripped[2:].strip()))
-            if ev:
-                events.add(ev)
-        else:
+        if indent == child_indent:
             m = kv_re.match(stripped)
-            if m:
-                ev = m.group(1) if m.group(1) is not None else (
-                    m.group(2) if m.group(2) is not None else m.group(3)
+            if not m:
+                cur_event = None
+                continue
+            cur_event = m.group(1) if m.group(1) is not None else (
+                m.group(2) if m.group(2) is not None else m.group(3)
+            )
+            tail = m.group(4).strip()
+            add_event(cur_event, flow_config(tail) if tail else {})
+            config_indent = None
+            pending_key = None
+            continue
+        if cur_event is None or indent < child_indent:
+            continue
+        cfg = configs.get(cur_event)
+        if not isinstance(cfg, dict):
+            continue
+        if stripped == "-" or stripped.startswith("- "):
+            if pending_key is not None and config_indent is not None and indent >= config_indent:
+                cfg.setdefault(pending_key, []).append(
+                    _unquote_uses(_strip_node_props(stripped[1:].strip()))
                 )
-                events.add(ev)
-    return events
+            continue
+        if config_indent is None:
+            config_indent = indent
+        if indent != config_indent:
+            continue
+        m = kv_re.match(stripped)
+        if not m:
+            pending_key = None
+            continue
+        key = m.group(1) if m.group(1) is not None else (
+            m.group(2) if m.group(2) is not None else m.group(3)
+        )
+        tail = m.group(4).strip()
+        if key in cfg:
+            cfg["__invalid__"] = []
+            pending_key = None
+            continue
+        if tail:
+            cfg[key] = _parse_trigger_value_list(tail)
+            pending_key = None
+        else:
+            cfg[key] = []
+            pending_key = key
+    return configs
+
+
+def _gha_glob_match(pattern: str, value: str) -> bool:
+    """Match a GitHub Actions filter glob (`*`, `**`, `?`, `[...]`) (#55)."""
+    regex: list[str] = []
+    i = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            if pattern.startswith("**", i):
+                regex.append(".*")
+                i += 2
+                if i < len(pattern) and pattern[i] == "/":
+                    i += 1
+                    regex[-1] = "(?:.*/)?"
+            else:
+                regex.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            regex.append("[^/]")
+            i += 1
+        elif ch == "[" and i + 1 < len(pattern):
+            j = pattern.find("]", i + 1)
+            if j > i + 1:
+                inner = pattern[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                regex.append(f"[{inner}]")
+                i = j + 1
+            else:
+                regex.append(re.escape(ch))
+                i += 1
+        else:
+            regex.append(re.escape(ch))
+            i += 1
+    return re.fullmatch("".join(regex), value) is not None
+
+
+def _gha_filter_matches(patterns: list[str], value: str) -> bool:
+    """Ordered positive/negative filter-pattern evaluation for `value` (#55)."""
+    matched = False
+    for pat in patterns:
+        negated = pat.startswith("!")
+        if _gha_glob_match(pat[1:] if negated else pat, value):
+            matched = not negated
+    return matched
+
+
+def _workflow_triggers_cover_ci(
+    code_lines: list[tuple[int, str]], total_lines: int
+) -> bool:
+    """True when `on:` runs the workflow for develop push and pull_request (#55).
+
+    Both events must be present and their filters must not exclude the runs the
+    governance gate exists for: `branches: [main]` (no develop PRs),
+    `types: [closed]`, tag-only push, or path filters that skip change sets.
+    """
+    configs = _workflow_on_event_configs(code_lines, total_lines)
+    for event in ("push", "pull_request"):
+        if event not in configs:
+            return False
+        cfg = configs[event]
+        if cfg is None:
+            continue
+        if "__invalid__" in cfg:
+            return False
+        branches = cfg.get("branches")
+        branches_ignore = cfg.get("branches-ignore")
+        if branches is not None and branches_ignore is not None:
+            return False
+        if branches is not None and not _gha_filter_matches(branches, "develop"):
+            return False
+        if branches_ignore is not None and _gha_filter_matches(branches_ignore, "develop"):
+            return False
+        if event == "push" and cfg.get("tags") is not None and branches is None:
+            return False
+        paths = cfg.get("paths")
+        if paths is not None and paths != ["**"]:
+            return False
+        if cfg.get("paths-ignore"):
+            return False
+        if event == "pull_request":
+            types = cfg.get("types")
+            if types is not None and not {"opened", "synchronize"}.issubset(set(types)):
+                return False
+    return True
 
 
 def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
@@ -2331,11 +2602,19 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
     for i, (name, start, tail) in enumerate(entries):
         end = entries[i + 1][1] - 1 if i + 1 < len(entries) else jobs_end
         body = [(ln, text) for ln, text in code_lines if start < ln <= end]
-        job: dict[str, Any] = {"name": name, "start": start, "end": end, "disabled": False, "steps": []}
+        job: dict[str, Any] = {
+            "name": name, "start": start, "end": end, "disabled": False,
+            "steps": [], "needs": [], "if_raw": None,
+        }
         if tail.startswith("{"):
             flow = _parse_flow_mapping(tail)
-            if flow is not None and "if" in flow and _is_static_false_if(flow["if"]):
-                job["disabled"] = True
+            if flow is not None:
+                if "if" in flow:
+                    job["if_raw"] = flow["if"]
+                    if _is_static_false_if(flow["if"]):
+                        job["disabled"] = True
+                if "needs" in flow:
+                    job["needs"] = _parse_trigger_value_list(flow["needs"])
             jobs.append(job)
             continue
         if not body:
@@ -2345,7 +2624,7 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
         job_shell = _extract_defaults_run_shell(code_lines, start + 1, end, prop_indent)
         eff_job_shell = job_shell if job_shell is not None else wf_default_shell
         steps_lineno: int | None = None
-        for lineno, text in body:
+        for body_idx, (lineno, text) in enumerate(body):
             indent = len(text) - len(text.lstrip(" "))
             if indent != prop_indent:
                 continue
@@ -2359,8 +2638,28 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
                 m.group(2) if m.group(2) is not None else m.group(3)
             )
             val = m.group(4).strip()
-            if key == "if" and _is_static_false_if(val):
-                job["disabled"] = True
+            if key == "if":
+                job["if_raw"] = val
+                if _is_static_false_if(val):
+                    job["disabled"] = True
+            elif key == "needs":
+                if val:
+                    job["needs"] = _parse_trigger_value_list(val)
+                else:
+                    needs: list[str] = []
+                    for _nln, ntext in body[body_idx + 1 :]:
+                        nindent = len(ntext) - len(ntext.lstrip(" "))
+                        nstripped = ntext.strip()
+                        if nstripped == "-" or nstripped.startswith("- "):
+                            if nindent >= prop_indent:
+                                needs.append(
+                                    _unquote_uses(_strip_node_props(nstripped[1:].strip()))
+                                )
+                                continue
+                            break
+                        if nindent <= prop_indent:
+                            break
+                    job["needs"] = needs
             elif key == "steps" and val == "":
                 steps_lineno = lineno
         if steps_lineno is not None:
@@ -2433,25 +2732,517 @@ def _shell_line_terminates_step(shell_line: str) -> bool:
     return False
 
 
+def _job_reachable(jobs: list[dict[str, Any]], job: dict[str, Any]) -> bool:
+    """True when `job` is not skipped via a disabled/missing `needs:` chain (#55).
+
+    GitHub Actions skips a job whose needed job was skipped (statically
+    disabled) unless the job's `if:` uses `always()`. The check is transitive
+    and fails closed on missing or cyclic needs and duplicate job ids.
+    """
+    by_name: dict[str, dict[str, Any]] = {}
+    for entry in jobs:
+        if entry["name"] in by_name:
+            return False
+        by_name[entry["name"]] = entry
+    memo: dict[str, bool] = {}
+
+    def runnable(name: str, stack: frozenset[str]) -> bool:
+        if name in memo:
+            return memo[name]
+        target = by_name.get(name)
+        if target is None or name in stack:
+            return False
+        if target["disabled"]:
+            memo[name] = False
+            return False
+        needs = target.get("needs") or []
+        if_raw = target.get("if_raw")
+        always = bool(
+            if_raw and re.search(r"\balways\s*\(", _decode_yaml_if_scalar(str(if_raw)))
+        )
+        result = True
+        if needs and not always:
+            result = all(runnable(need, stack | {name}) for need in needs)
+        memo[name] = result
+        return result
+
+    return runnable(job["name"], frozenset())
+
+
+def _split_shell_segments(raw: str) -> list[tuple[str | None, str]]:
+    """Split a shell line into `(operator_before, segment)` at top level (#55).
+
+    Splits on `;`, `&&`, `||`, `|`, `&` outside quotes and parentheses;
+    comments truncate the line. `$'…'` ANSI-C quoting is escape-aware.
+    """
+    segs: list[tuple[str | None, str]] = []
+    start = 0
+    op: str | None = None
+    i = 0
+    n = len(raw)
+    paren = 0
+    quote: str | None = None
+    while i < n:
+        ch = raw[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+            _, i = _decode_ansi_c_quoted(raw, i + 2)
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or raw[i - 1] in " \t;&|()"):
+            break
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif paren == 0 and (raw.startswith("&&", i) or raw.startswith("||", i)):
+            segs.append((op, raw[start:i]))
+            op = raw[i : i + 2]
+            i += 2
+            start = i
+            continue
+        elif paren == 0 and ch in ";|&":
+            segs.append((op, raw[start:i]))
+            op = ch
+            i += 1
+            start = i
+            continue
+        i += 1
+    segs.append((op, raw[start:i]))
+    return [(o, s.strip()) for o, s in segs if s.strip()]
+
+
+def _shell_atom_truth(seg: str) -> bool | None:
+    """Static truth of one simple shell command (`true`/`false`/`:`, negated)."""
+    s = seg.strip()
+    negated = False
+    while s.startswith("!") and (len(s) == 1 or s[1] in " \t("):
+        negated = not negated
+        s = s[1:].strip()
+    if s.startswith("(") and s.endswith(")"):
+        inner = _shell_atom_truth(s[1:-1])
+        return None if inner is None else (not inner if negated else inner)
+    m = re.match(r"^(?:command\s+|builtin\s+)?(true|false|:)(?:\s|$)", s)
+    if m:
+        truth = m.group(1) != "false"
+        return not truth if negated else truth
+    m = re.match(r"^(?:\[\[?|test)\s+(true|false)\s*(?:\]\]?)?$", s)
+    if m:
+        truth = m.group(1) == "true"
+        return not truth if negated else truth
+    return None
+
+
+def _shell_cond_truth(parts: list[tuple[str | None, str]]) -> bool | None:
+    """Static truth of an `if`/`while` condition command list (#55)."""
+    if not parts:
+        return None
+    # Only the last `;`-separated command list decides the condition status.
+    last = 0
+    for idx, (op, _seg) in enumerate(parts):
+        if op in (";", "&"):
+            last = idx
+    group = parts[last:]
+    or_terms: list[list[str]] = [[group[0][1]]]
+    for op, seg in group[1:]:
+        if op == "||":
+            or_terms.append([seg])
+        elif op == "&&":
+            or_terms[-1].append(seg)
+        else:
+            or_terms[-1].append(seg)
+    term_truths: list[bool | None] = []
+    for term in or_terms:
+        atoms = [_shell_atom_truth(seg) for seg in term]
+        if any(a is False for a in atoms):
+            term_truths.append(False)
+        elif all(a is True for a in atoms):
+            term_truths.append(True)
+        else:
+            term_truths.append(None)
+    if any(t is True for t in term_truths):
+        return True
+    if all(t is False for t in term_truths):
+        return False
+    return None
+
+
+def _shell_cleaned_tokens(seg: str) -> list[str]:
+    """Whitespace tokens of a segment with quoted strings blanked out (#55)."""
+    out: list[str] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "\\":
+            out.append("x")
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            _, i = _decode_ansi_c_quoted(seg, i + 2)
+            out.append("x")
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < n and seg[j] != ch:
+                j += 2 if ch == '"' and seg[j] == "\\" else 1
+            i = j + 1 if j < n else n
+            out.append("x")
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "{":
+            depth = 0
+            j = i + 1
+            while j < n:
+                if seg[j] == "{":
+                    depth += 1
+                elif seg[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            i = j
+            out.append("x")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).split()
+
+
+def _shell_brace_delta(seg: str) -> int:
+    """Net standalone `{`/`}` group-brace delta of a segment (#55)."""
+    tokens = _shell_cleaned_tokens(seg)
+    delta = 0
+    for idx, tok in enumerate(tokens):
+        if tok not in ("{", "}"):
+            continue
+        prev = tokens[idx - 1] if idx else None
+        if (
+            idx == 0
+            or prev in ("then", "do", "else", "{", "(", "!", "time", "function")
+            or (prev is not None and (prev.endswith("()") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", prev) and idx >= 2 and tokens[idx - 2] == "function"))
+        ):
+            delta += 1 if tok == "{" else -1
+        elif tok == "}" and idx == 0:
+            delta -= 1
+    return delta
+
+
+def _shell_paren_delta(seg: str) -> int:
+    """Net parenthesis delta of a segment outside quotes (#55)."""
+    tokens = _shell_cleaned_tokens(seg)
+    delta = 0
+    for tok in tokens:
+        delta += tok.count("(") - tok.count(")")
+    return delta
+
+
+_FUNC_DEF_RE = re.compile(
+    r"^(?:function\s+([A-Za-z_][A-Za-z0-9_-]*)(?:\s*\(\s*\))?|"
+    r"([A-Za-z_][A-Za-z0-9_-]*)\s*\(\s*\))\s*([{(])?"
+)
+
+
+def _shell_call_name(seg: str) -> str | None:
+    """First command word of a segment, stripped of keywords/assignments."""
+    s = seg.strip()
+    while True:
+        m = re.match(
+            r"^(?:if|elif|while|until|then|do|else|time|command|builtin|exec|!|\{|\()\s+",
+            s,
+        )
+        if m:
+            s = s[m.end() :].lstrip()
+            continue
+        m = re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=\S*\s+", s)
+        if m:
+            s = s[m.end() :].lstrip()
+            continue
+        break
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)(?=$|[\s;|&()<>])", s)
+    return m.group(1) if m else None
+
+
+def _shell_step_line_reachability(
+    step_lines: list[tuple[int, str]],
+) -> dict[int, tuple[bool, bool]]:
+    """Per-line `(reachable, top_level)` for one step's shell lines (#55).
+
+    Lines inside a never-called function body, a statically dead
+    `if`/`while`/`until`/`for` branch, or a multi-line array literal do not
+    execute and cannot satisfy the governance install gate. A function body
+    counts only when the function is called from reachable code after its
+    definition (transitively, for nested definitions).
+    """
+    frames: list[dict[str, Any]] = []
+    line_state: dict[int, tuple[bool, tuple[str, ...]]] = {}
+    defs: list[tuple[int, str, tuple[str, ...], bool]] = []
+    calls: list[tuple[int, str, tuple[str, ...], bool]] = []
+    order = 0
+
+    def structural_dead() -> bool:
+        return any(f["dead"] for f in frames if f["kind"] in ("if", "loop", "case", "array"))
+
+    def enclosing() -> tuple[str, ...]:
+        return tuple(f["name"] for f in frames if f["kind"] in ("function", "function_pending"))
+
+    def pop_kind(kinds: tuple[str, ...]) -> dict[str, Any] | None:
+        for idx in range(len(frames) - 1, -1, -1):
+            if frames[idx]["kind"] in kinds:
+                frame = frames[idx]
+                del frames[idx:]
+                return frame
+        return None
+
+    def top_kind(kind: str) -> dict[str, Any] | None:
+        for frame in reversed(frames):
+            if frame["kind"] == kind:
+                return frame
+        return None
+
+    def apply_depth_deltas(seg: str, skip: dict[str, Any] | None = None) -> None:
+        brace = _shell_brace_delta(seg)
+        paren = _shell_paren_delta(seg)
+        for frame in list(frames):
+            if frame is skip or frame["kind"] not in ("function", "array"):
+                continue
+            frame["depth"] += brace if frame["depth_kind"] == "brace" else paren
+            if frame["depth"] <= 0:
+                frames.remove(frame)
+
+    def process(op: str | None, seg: str) -> None:
+        nonlocal order
+        order += 1
+        s = seg.strip()
+        if not s:
+            return
+        dead_now = structural_dead()
+        enc_now = enclosing()
+        def_m = _FUNC_DEF_RE.match(s)
+        is_def = bool(def_m) and not re.match(r"^(?:if|while|until|for|case)\b", s)
+        if is_def and def_m is not None:
+            name = def_m.group(1) or def_m.group(2)
+            defs.append((order, name, enc_now, dead_now))
+        else:
+            call = _shell_call_name(s)
+            if call:
+                calls.append((order, call, enc_now, dead_now))
+
+        # A pending condition absorbs segments until `then`/`do`.
+        if frames and frames[-1].get("pending") and not re.match(
+            r"^(?:then|do|elif|else|fi|done)\b", s
+        ):
+            frames[-1]["cond"].append((op, s))
+            apply_depth_deltas(s)
+            return
+
+        # Pending function definition awaiting its body opener.
+        if frames and frames[-1]["kind"] == "function_pending" and s[:1] in ("{", "("):
+            frame = frames[-1]
+            frame["kind"] = "function"
+            frame["depth_kind"] = "brace" if s[0] == "{" else "paren"
+            frame["depth"] = max(
+                _shell_brace_delta(s) if s[0] == "{" else _shell_paren_delta(s), 1
+            )
+            apply_depth_deltas(s, skip=frame)
+            return
+
+        m = re.match(r"^if(?:\s+(.*))?$", s, re.S)
+        if m:
+            frames.append({
+                "kind": "if", "dead": False, "seen_true": False,
+                "pending": True, "phase": "cond",
+                "cond": [(None, m.group(1) or "")],
+            })
+            apply_depth_deltas(s)
+            return
+        m = re.match(r"^elif(?:\s+(.*))?$", s, re.S)
+        if m:
+            frame = top_kind("if")
+            if frame is not None:
+                frame["pending"] = True
+                frame["phase"] = "elif"
+                frame["dead"] = False
+                frame["cond"] = [(None, m.group(1) or "")]
+            apply_depth_deltas(s)
+            return
+        m = re.match(r"^then(?:\s+(.*))?$", s, re.S)
+        if m:
+            frame = top_kind("if")
+            if frame is not None and frame.get("pending"):
+                truth = _shell_cond_truth(frame["cond"])
+                if frame["phase"] == "cond":
+                    frame["dead"] = truth is False
+                    frame["seen_true"] = truth is True
+                else:
+                    frame["dead"] = bool(frame["seen_true"]) or truth is False
+                    frame["seen_true"] = bool(frame["seen_true"]) or truth is True
+                frame["pending"] = False
+            apply_depth_deltas(s)
+            if m.group(1):
+                process(None, m.group(1))
+            return
+        m = re.match(r"^else(?:\s+(.*))?$", s, re.S)
+        if m:
+            frame = top_kind("if")
+            if frame is not None:
+                frame["dead"] = bool(frame["seen_true"])
+                frame["pending"] = False
+            apply_depth_deltas(s)
+            if m.group(1):
+                process(None, m.group(1))
+            return
+        if re.match(r"^fi(?:\s|$)", s):
+            pop_kind(("if",))
+            apply_depth_deltas(s)
+            return
+        m = re.match(r"^(while|until)(?:\s+(.*))?$", s, re.S)
+        if m:
+            frames.append({
+                "kind": "loop", "dead": False, "pending": True,
+                "invert": m.group(1) == "until",
+                "cond": [(None, m.group(2) or "")], "for_seg": None,
+            })
+            apply_depth_deltas(s)
+            return
+        if re.match(r"^(?:for|select)\b", s):
+            frames.append({
+                "kind": "loop", "dead": False, "pending": True,
+                "invert": False, "cond": [], "for_seg": s,
+            })
+            apply_depth_deltas(s)
+            return
+        m = re.match(r"^do(?:\s+(.*))?$", s, re.S)
+        if m:
+            frame = top_kind("loop")
+            if frame is not None and frame.get("pending"):
+                if frame["for_seg"] is not None:
+                    frame["dead"] = bool(
+                        re.match(r"^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s*$", frame["for_seg"])
+                    )
+                else:
+                    truth = _shell_cond_truth(frame["cond"])
+                    frame["dead"] = truth is True if frame["invert"] else truth is False
+                frame["pending"] = False
+            apply_depth_deltas(s)
+            if m.group(1):
+                process(None, m.group(1))
+            return
+        if re.match(r"^done(?:\s|$)", s):
+            pop_kind(("loop",))
+            apply_depth_deltas(s)
+            return
+        if re.match(r"^case\b", s):
+            frames.append({"kind": "case", "dead": False})
+            apply_depth_deltas(s)
+            return
+        if re.match(r"^esac(?:\s|$)", s):
+            pop_kind(("case",))
+            apply_depth_deltas(s)
+            return
+        if is_def and def_m is not None:
+            name = def_m.group(1) or def_m.group(2)
+            opener = def_m.group(3)
+            apply_depth_deltas(s)
+            if opener == "{":
+                frames.append({
+                    "kind": "function", "name": name, "dead": False,
+                    "depth_kind": "brace", "depth": max(_shell_brace_delta(s), 1),
+                })
+            elif opener == "(":
+                frames.append({
+                    "kind": "function", "name": name, "dead": False,
+                    "depth_kind": "paren", "depth": max(_shell_paren_delta(s), 1),
+                })
+            else:
+                frames.append({
+                    "kind": "function_pending", "name": name, "dead": False,
+                    "depth_kind": "brace", "depth": 1,
+                })
+            return
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=\(", s) and _shell_paren_delta(s) > 0:
+            apply_depth_deltas(s)
+            frames.append({
+                "kind": "array", "dead": True,
+                "depth_kind": "paren", "depth": _shell_paren_delta(s),
+            })
+            return
+        apply_depth_deltas(s)
+
+    for lineno, shell_line in step_lines:
+        line_state[lineno] = (structural_dead(), enclosing())
+        for op, seg in _split_shell_segments(shell_line):
+            process(op, seg)
+
+    called: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for call_order, name, enc, dead in calls:
+            if name in called or dead or not set(enc).issubset(called):
+                continue
+            if any(
+                d_name == name
+                and d_order < call_order
+                and not d_dead
+                and set(d_enc).issubset(called)
+                for d_order, d_name, d_enc, d_dead in defs
+            ):
+                called.add(name)
+                changed = True
+
+    return {
+        lineno: (
+            not dead and all(name in called for name in enc),
+            len(enc) == 0,
+        )
+        for lineno, (dead, enc) in line_state.items()
+    }
+
+
 def _collect_klaw_gov_governance_run_lines(
     raw: str, run_lines: list[tuple[int, str]]
 ) -> set[int]:
     """Run-line numbers belonging to reachable `governance` job steps in ci.yml (#53, #55)."""
     code_lines = _workflow_code_lines_with_if_values(raw)
-    if not {"push", "pull_request"}.issubset(_workflow_on_events(code_lines, len(raw.splitlines()))):
+    if not _workflow_triggers_cover_ci(code_lines, len(raw.splitlines())):
         return set()
+    jobs = _parse_workflow_jobs(raw)
     scoped: set[int] = set()
-    for job in _parse_workflow_jobs(raw):
+    for job in jobs:
         if job["name"] != "governance" or job["disabled"]:
+            continue
+        if not _job_reachable(jobs, job):
             continue
         for step in job["steps"]:
             if step["disabled"]:
                 continue
-            for lineno, shell_line in run_lines:
-                if step["start"] <= lineno <= step["end"]:
-                    scoped.add(lineno)
-                    if _shell_line_terminates_step(shell_line):
-                        break
+            step_lines = [
+                (lineno, shell_line)
+                for lineno, shell_line in run_lines
+                if step["start"] <= lineno <= step["end"]
+            ]
+            reachability = _shell_step_line_reachability(step_lines)
+            for lineno, shell_line in step_lines:
+                reachable, top_level = reachability.get(lineno, (True, True))
+                if not reachable:
+                    continue
+                scoped.add(lineno)
+                if top_level and _shell_line_terminates_step(shell_line):
+                    break
     return scoped
 
 
@@ -3731,6 +4522,303 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 f"          \tcargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
                 "          \tEOF\n"
                 "          {cmd}\n",
+            ),
+        )
+        # Round-3 distinct-review findings (#55): BLK `$'…'`/`$"…"` heredoc
+        # delimiters and validNB-1..4 (dead shell regions, trigger filters,
+        # YAML `\x` escapes in `if:`, disabled `needs:` dependencies).
+        def insert_job_prop(d: pathlib.Path, job_name: str, prop_block: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            for job in _parse_workflow_jobs(raw):
+                if job["name"] == job_name:
+                    lines = raw.splitlines(keepends=True)
+                    lines.insert(job["start"], prop_block)
+                    path.write_text("".join(lines), encoding="utf-8")
+                    return
+            raise AssertionError(f"self-test seed missing: {job_name} job in ci.yml")
+
+        # BLK: `$'…'` / `$"…"` / ANSI-C-escaped / suffixed heredoc delimiters
+        for case, opener, terminator in (
+            ("dollar_squote", "cat <<$'EOF'", "EOF"),
+            ("dollar_dquote", 'cat <<$"EOF"', "EOF"),
+            ("ansi_hex", r"cat <<$'E\x4fF'", "EOF"),
+            ("suffix", "cat <<EOF$'x'", "EOFx"),
+        ):
+            expect_fail(
+                f"neg_klaw_gov_{case}_heredoc_hides_malformed",
+                lambda d, opener=opener, terminator=terminator: append_wf(
+                    d,
+                    "      - name: Dollar-quoted heredoc terminator truncation\n"
+                    "        run: |\n"
+                    f"          {opener} > /dev/null\n"
+                    "          doc\n"
+                    f"          {terminator}\n"
+                    f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n",
+                ),
+                "not `--tag`",
+            )
+        expect_fail(
+            "neg_klaw_gov_dollar_squote_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<$'EOF' > /dev/null\n"
+                "          {cmd}\n"
+                "          EOF\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_dollar_quoted_heredoc_doc_ignored_then_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<$'EOF' > /dev/null\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          EOF\n"
+                '          cat <<$"EOF" > /dev/null\n'
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          EOF\n"
+                "          {cmd}\n",
+            ),
+        )
+
+        # validNB-1: install only in a dead shell region vs reachable forms
+        expect_fail(
+            "neg_klaw_gov_uncalled_function_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          install_gov() {\n"
+                "            {cmd}\n"
+                "          }\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_if_false_then_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          if false; then\n"
+                "            {cmd}\n"
+                "          fi\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_while_false_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          while false; do\n"
+                "            {cmd}\n"
+                "          done\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_until_true_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          until true; do\n"
+                "            {cmd}\n"
+                "          done\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_called_function_body_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          install_gov() {\n"
+                "            {cmd}\n"
+                "          }\n"
+                "          install_gov\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_if_false_else_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          if false; then\n"
+                "            echo skipped\n"
+                "          else\n"
+                "            {cmd}\n"
+                "          fi\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_while_true_break_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          while true; do\n"
+                "            {cmd}\n"
+                "            break\n"
+                "          done\n",
+            ),
+        )
+
+        # validNB-2: trigger filters excluding develop push/pull_request runs
+        expect_fail(
+            "neg_klaw_gov_on_flow_pr_branches_main_only",
+            lambda d: replace_ci_on_block(
+                d, "on: {push, pull_request: {branches: [main]}}\n"
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_on_pr_types_closed_only",
+            lambda d: replace_ci_on_block(
+                d,
+                "on:\n"
+                "  push:\n"
+                "    branches: [develop, main]\n"
+                "  pull_request:\n"
+                "    branches: [develop, main]\n"
+                "    types: [closed]\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_on_pr_branches_block_main_only",
+            lambda d: replace_ci_on_block(
+                d,
+                "on:\n"
+                "  push:\n"
+                "  pull_request:\n"
+                "    branches:\n"
+                "      - main\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_on_push_tags_only",
+            lambda d: replace_ci_on_block(
+                d,
+                "on:\n"
+                "  push:\n"
+                "    tags: ['v*']\n"
+                "  pull_request:\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_on_paths_filter_skips_changes",
+            lambda d: replace_ci_on_block(
+                d,
+                "on:\n"
+                "  push:\n"
+                "    paths: ['web/**']\n"
+                "  pull_request:\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_on_explicit_branches_and_types",
+            lambda d: replace_ci_on_block(
+                d,
+                "on:\n"
+                "  push:\n"
+                "    branches: [develop, main]\n"
+                "  pull_request:\n"
+                "    branches: [develop, main]\n"
+                "    types: [opened, synchronize, reopened]\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_on_flow_branches_and_types",
+            lambda d: replace_ci_on_block(
+                d,
+                "on: {push: {branches: [develop]}, pull_request: "
+                "{branches: [develop, main], types: [opened, synchronize]}}\n",
+            ),
+        )
+
+        # validNB-3: YAML `\x` escapes in double-quoted `if:` scalars
+        expect_fail(
+            "neg_klaw_gov_hex_escape_false_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                '        if: "\\x66alse"\n'
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_hex_escape_false_flow_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                '      - {name: Install klaw-gov, if: "\\x66alse", run: "{cmd}"}\n',
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_hex_escape_true_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                '        if: "\\x74rue"\n'
+                "        run: {cmd}\n",
+            ),
+        )
+
+        # validNB-4: `needs:` on a statically disabled (or missing) job
+        expect_fail(
+            "neg_klaw_gov_needs_disabled_check_job",
+            lambda d: (
+                insert_job_prop(d, "governance", "    needs: check\n"),
+                insert_job_prop(d, "check", "    if: false\n"),
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_needs_transitively_disabled_job",
+            lambda d: (
+                insert_job_prop(d, "governance", "    needs: [check]\n"),
+                insert_job_prop(d, "check", "    needs:\n      - lint\n"),
+                append_wf(
+                    d,
+                    "  lint:\n"
+                    "    if: false\n"
+                    "    runs-on: ubuntu-24.04\n"
+                    "    steps:\n"
+                    "      - run: echo lint\n",
+                ),
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_needs_missing_job",
+            lambda d: insert_job_prop(d, "governance", "    needs: nonexistent_job\n"),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_needs_enabled_check_job",
+            lambda d: insert_job_prop(d, "governance", "    needs:\n      - check\n"),
+        )
+        expect_pass(
+            "pos_klaw_gov_needs_disabled_but_always",
+            lambda d: (
+                insert_job_prop(
+                    d, "governance", "    needs: check\n    if: ${{ always() }}\n"
+                ),
+                insert_job_prop(d, "check", "    if: false\n"),
             ),
         )
         expect_pass(
