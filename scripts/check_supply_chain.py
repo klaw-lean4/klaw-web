@@ -34,7 +34,8 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    pre-release drift, backtick-split `@`, floating branches, short SHAs, prose
    `` `klaw-spec` (`vX`) `` forms including annotated and multi-line parentheses, GitHub
    `/tree`/`/releases/tag`/`/commit` URL paths, `--tag`/`--branch` flags (including
-   quoted and backticked values, bound per command segment), and non-pinned
+   quoted and backticked values — slash branch/tag values included — with optional
+   backslash-newline continuation between flag and value, bound per command segment), and non-pinned
    40-hex revisions) are rejected anywhere in `SPEC.md`, not only inside the Governance
    bullet (#53 item 3). A 40-hex revision explicitly bound to a non-`klaw-spec` `owner/repo`
    reference (`actions/checkout@<sha>`, `` `owner/repo@tag` (`<sha>`) ``) belongs to that
@@ -65,8 +66,12 @@ PINNED_KLAW_GOV_REV = "279ada60fc04653824f82a2191eab00d3f2f5e2d"
 # prose `` `klaw-spec` (`vX`) `` forms with annotations or line breaks, GitHub URL paths,
 # and `--tag`/`--branch` CLI flags) are captured and then validated against
 # PINNED_KLAW_GOV_TAG so every stale or non-pinned reference fails closed (#53, validNB-2).
-_SPEC_GAP = r"[ \t]*(?:\n[ \t]*)?"  # same line, or exactly one line break
+_LINE_CONT = r"\\[ \t]*\r?\n"  # shell line continuation (backslash-newline)
+_SPEC_GAP = r"[ \t]*(?:(?:\\[ \t]*\r?\n|\r?\n)[ \t]*)?"  # same line, or one line break/continuation
 _SPEC_TAG_TOKEN = r"[0-9A-Za-z][0-9A-Za-z._+-]*"
+# Quoted/backticked CLI flag values may name slash branches/tags (`feature/foo`, `release/v1`);
+# the unquoted token scope is unchanged (validNB-1, #issuecomment-8309896171).
+_SPEC_QUOTED_TAG_TOKEN = r"[0-9A-Za-z][0-9A-Za-z._+/-]*"
 KLAW_SPEC_TAG_REF_RES = (
     # `klaw-spec@v0.1.0`, `klaw-spec.git@v0.1.0`, `klaw-spec/klaw-gov@v0.1.0`,
     # `` `klaw-spec` @ `v0.1.0` ``, `klaw-spec@develop`, `klaw-spec@a670d295`
@@ -94,11 +99,15 @@ KLAW_SPEC_COMPARE_URL_RE = re.compile(
     rf"klaw-spec(?:\.git)?/compare/`?(?P<base>{_SPEC_TAG_TOKEN}?)\.\.\.?(?P<head>{_SPEC_TAG_TOKEN})",
     re.IGNORECASE,
 )
+# Whitespace between a CLI flag and its value, admitting shell backslash-newline continuations
+# (`--tag \` + newline + `v0.1.0`) as well as `=` (validNB-1, #issuecomment-8309896171).
+_CLI_FLAG_WS = rf"(?:[ \t]|{_LINE_CONT})"
+_CLI_FLAG_SEP = rf"(?:{_CLI_FLAG_WS}+(?:={_CLI_FLAG_WS}*)?|={_CLI_FLAG_WS}*)"
 KLAW_SPEC_CLI_FLAG_RE = re.compile(
-    rf"""(?P<flag>--tag|--branch|--rev){_SPEC_GAP}(?:=|\s)(?:"""
-    rf"""'(?P<sval>{_SPEC_TAG_TOKEN})'"""
-    rf"""|"(?P<dval>{_SPEC_TAG_TOKEN})\""""
-    rf"""|`(?P<bval>{_SPEC_TAG_TOKEN})`"""
+    rf"""(?P<flag>--tag|--branch|--rev){_CLI_FLAG_SEP}(?:"""
+    rf"""'(?P<sval>{_SPEC_QUOTED_TAG_TOKEN})'"""
+    rf"""|"(?P<dval>{_SPEC_QUOTED_TAG_TOKEN})\""""
+    rf"""|`(?P<bval>{_SPEC_QUOTED_TAG_TOKEN})`"""
     rf"""|(?P<val>{_SPEC_TAG_TOKEN})"""
     rf""")""",
     re.IGNORECASE,
@@ -107,9 +116,10 @@ KLAW_SPEC_CLI_FLAG_RE = re.compile(
 # span boundary: `_command_segments` keeps the backtick pair inside the flag's segment
 # so the `bval` alternative above is reachable (validNB-1).
 _CLI_FLAG_BEFORE_BACKTICK_RE = re.compile(
-    r"(?:--tag|--branch|--rev)(?:[ \t]*=[ \t]*|[ \t]+)$", re.IGNORECASE
+    rf"(?:--tag|--branch|--rev)(?:{_CLI_FLAG_WS}+(?:={_CLI_FLAG_WS}*)?|={_CLI_FLAG_WS}*)$",
+    re.IGNORECASE,
 )
-_BACKTICKED_CLI_FLAG_VALUE_RE = re.compile(r"`[0-9A-Za-z][0-9A-Za-z._+-]*`")
+_BACKTICKED_CLI_FLAG_VALUE_RE = re.compile(rf"`{_SPEC_QUOTED_TAG_TOKEN}`")
 _SPEC_ARCHIVE_EXTS = (".tar.gz", ".tgz", ".zip")
 HEX40_REF_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{40}(?![0-9A-Fa-f])")
 # 40-hex revisions explicitly bound to another `owner/repo` reference (`actions/checkout@<sha>`,
@@ -3159,6 +3169,106 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         expect_pass(
             "pos_spec_md_cli_flag_nearest_after_is_other_repo",
             lambda d: append_spec_lines(d, "--tag v0.1.0 klaw-lean4/klaw-lean4, klaw-spec"),
+        )
+        # Round-7 validNB-1 (#issuecomment-8309896171): quoted/backticked slash branch/tag values
+        # (`feature/foo`, `release/v1`) and a backslash-newline line continuation between a CLI
+        # flag and its value must fail closed on klaw-spec commands, while other-repo controls
+        # with the same spellings still pass (INV-10).
+        expect_fail(
+            "neg_spec_md_cli_single_quoted_slash_branch",
+            lambda d: append_spec_lines(d, "klaw-spec --branch 'feature/foo'"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@feature/foo` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_double_quoted_slash_tag",
+            lambda d: append_spec_lines(
+                d,
+                f'cargo install --git {PINNED_KLAW_GOV_REPO} --tag "release/v1" klaw-gov',
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@release/v1` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_backticked_slash_branch",
+            lambda d: append_spec_lines(d, "klaw-spec --branch `feature/foo`"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@feature/foo` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_backticked_slash_tag",
+            lambda d: append_spec_lines(d, "klaw-spec --tag `release/v1`"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@release/v1` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_other_repo_then_klaw_spec_quoted_slash_branch_same_line",
+            lambda d: append_spec_lines(
+                d,
+                "cargo install --git https://github.com/klaw-lean4/klaw-lean4 --branch 'feature/foo' "
+                f"klaw-tools; cargo install --git {PINNED_KLAW_GOV_REPO} --branch 'release/v1' klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@release/v1` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_line_continuation_flag_value",
+            lambda d: append_spec_lines(d, "klaw-spec --tag \\\nv0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_line_continuation_backticked_flag_value",
+            lambda d: append_spec_lines(d, "klaw-spec --tag \\\n`v0.1.0`"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_line_continuation_quoted_slash_branch",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} --branch \\\n'feature/foo' klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@feature/foo` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_quoted_slash_branch",
+            lambda d: append_spec_lines(
+                d,
+                "Other slash branch: cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+                "--branch 'feature/foo' klaw-tools",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_backticked_slash_tag",
+            lambda d: append_spec_lines(
+                d,
+                "Other slash tag: cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+                "--tag `release/v1` klaw-tools",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_klaw_spec_prose_then_other_repo_backticked_slash_branch",
+            lambda d: append_spec_lines(
+                d,
+                "klaw-spec is pinned; cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+                "--branch `feature/foo` klaw-tools",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_line_continuation_tag_value",
+            lambda d: append_spec_lines(
+                d,
+                "cargo install --git https://github.com/klaw-lean4/klaw-lean4 --tag \\\nv0.1.0 klaw-tools",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_line_continuation_backticked_tag_value",
+            lambda d: append_spec_lines(
+                d,
+                "cargo install --git https://github.com/klaw-lean4/klaw-lean4 --tag \\\n`v0.1.0` klaw-tools",
+            ),
         )
 
     return failures, counts["negative"], counts["positive"]
