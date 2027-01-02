@@ -817,10 +817,33 @@ def _read_node_version(root: pathlib.Path, errors: list[str]) -> str | None:
     return lines[0]
 
 
+def _parse_block_scalar_indicator(raw_indicator: str, parent_indent: int) -> tuple[bool, int | None]:
+    """Parse a YAML block scalar header (`|`, `>`, `|2`, `>-2`, `|2+`) and explicit content indent."""
+    cleaned = _strip_node_props(raw_indicator.strip())
+    m = re.match(r"^[|>](?:[+-]?([1-9]\d*)|([1-9]\d*)[+-]?|[+-]?)$", cleaned)
+    if not m:
+        return False, None
+    digit = m.group(1) or m.group(2)
+    return True, (parent_indent + int(digit) if digit else None)
+
+
+def _block_key_parent_indent(stripped: str, indent: int) -> tuple[int, re.Match[str] | None]:
+    """Return `(mapping_key_indent, dash_match)` for a line that may start with `- `."""
+    dm = re.match(r"^(\s*)(-\s+)(.*)$", stripped)
+    if not dm:
+        return indent, None
+    rest = dm.group(3)
+    # Bare sequence block scalar (`- |`) indents relative to `-`; `- key: |` indents relative to `key:`.
+    if re.match(r"^[|>]", _strip_node_props(rest)):
+        return len(dm.group(1)), dm
+    return len(dm.group(1)) + len(dm.group(2)), dm
+
+
 def _workflow_code_lines(raw: str) -> list[tuple[int, str]]:
     """(1-based line number, comment-stripped line) outside YAML block scalars and blank lines."""
     out: list[tuple[int, str]] = []
-    block_re = re.compile(r":\s*[|>][+-]?\d*\s*$")
+    block_re = re.compile(r":\s*([|>](?:[+-]?\d*|\d*[+-]?))\s*$")
+    seq_block_re = re.compile(r"^(\s*)-\s+([|>](?:[+-]?\d*|\d*[+-]?))\s*$")
     in_block = False
     block_parent_indent = 0
     block_content_indent: int | None = None
@@ -840,12 +863,25 @@ def _workflow_code_lines(raw: str) -> list[tuple[int, str]]:
             else:
                 in_block = False
                 block_content_indent = None
-        if block_re.search(stripped):
-            dm = re.match(r"^(\s*)-\s+", stripped)
-            block_parent_indent = len(dm.group(1)) if dm else indent
-            in_block = True
-            block_content_indent = None
-            continue
+        sm = seq_block_re.match(stripped)
+        if sm:
+            ok_blk, explicit_indent = _parse_block_scalar_indicator(sm.group(2), len(sm.group(1)))
+            if ok_blk:
+                block_parent_indent = len(sm.group(1))
+                block_content_indent = explicit_indent
+                in_block = True
+                continue
+        bm = block_re.search(stripped)
+        if bm:
+            key_indent, dm = _block_key_parent_indent(stripped, indent)
+            ok_blk, explicit_indent = _parse_block_scalar_indicator(bm.group(1), key_indent)
+            if ok_blk:
+                if dm is not None:
+                    out.append((lineno, f"{dm.group(1)}-"))
+                block_parent_indent = key_indent
+                block_content_indent = explicit_indent
+                in_block = True
+                continue
         out.append((lineno, stripped))
     return out
 
@@ -1170,7 +1206,7 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
 
 
 def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
-    """Return `(delimiter, strip_tabs)` pairs for heredocs opened on a shell line (#53)."""
+    """Return `(delimiter, strip_tabs)` pairs for heredocs opened on a shell line (#53, #55)."""
     out: list[tuple[str, bool]] = []
     i = 0
     n = len(shell_line)
@@ -1192,17 +1228,29 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
             quote = ch
             i += 1
             continue
-        if ch == "#" and (i == 0 or shell_line[i - 1].isspace()):
+        if ch == "#" and (i == 0 or shell_line[i - 1] in " \t;&|()"):
             break
-        if shell_line.startswith("$((", i) or shell_line.startswith("((", i):
+        if shell_line.startswith("$((", i) or (
+            shell_line.startswith("((", i) and (i == 0 or shell_line[i - 1] != "$")
+        ):
             # Arithmetic expansion/command: `<<` is a shift operator, not a heredoc (#55).
             j = i + 1 if shell_line[i] == "$" else i
             depth = 0
             while j < n:
                 cj = shell_line[j]
-                if cj in ("'", '"'):
-                    k = shell_line.find(cj, j + 1)
+                if cj == "\\":
+                    j += 2
+                    continue
+                if cj == "'":
+                    k = shell_line.find("'", j + 1)
                     j = n if k < 0 else k + 1
+                    continue
+                if cj == '"':
+                    j += 1
+                    while j < n and shell_line[j] != '"':
+                        j += 2 if shell_line[j] == "\\" else 1
+                    if j < n:
+                        j += 1
                     continue
                 if cj == "(":
                     depth += 1
@@ -1225,26 +1273,48 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
                 j += 1
             while j < n and shell_line[j] in " \t":
                 j += 1
-            delim = ""
-            if j < n and shell_line[j] in ("'", '"'):
-                q = shell_line[j]
-                k = shell_line.find(q, j + 1)
-                if k > j + 1:
-                    delim = shell_line[j + 1:k]
+            if j >= n or shell_line[j] == "#" or shell_line[j] in ";&|()<>":
+                i = j if j > i else i + 2
+                continue
+            delim_parts: list[str] = []
+            saw_word = False
+            while j < n and shell_line[j] not in " \t\r\n;&|()<>":
+                cj = shell_line[j]
+                if cj == "'":
+                    k = shell_line.find("'", j + 1)
+                    if k < 0:
+                        delim_parts.append(shell_line[j + 1 :])
+                        saw_word = True
+                        j = n
+                        break
+                    delim_parts.append(shell_line[j + 1 : k])
+                    saw_word = True
                     j = k + 1
-            elif j < n and shell_line[j] == "\\":
-                m = re.match(r"\\([A-Za-z0-9_][A-Za-z0-9_.-]*)", shell_line[j:])
-                if m:
-                    delim = m.group(1)
-                    j += len(m.group(0))
-            elif j < n:
-                # Bash accepts digit-leading delimiter words (`cat <<123`); #55.
-                m = re.match(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", shell_line[j:])
-                if m:
-                    delim = m.group(0)
-                    j += len(delim)
-            if delim:
-                out.append((delim, strip_tabs))
+                elif cj == '"':
+                    j += 1
+                    saw_word = True
+                    while j < n and shell_line[j] != '"':
+                        if shell_line[j] == "\\" and j + 1 < n and shell_line[j + 1] in ('"', "\\", "$", "`"):
+                            delim_parts.append(shell_line[j + 1])
+                            j += 2
+                        else:
+                            delim_parts.append(shell_line[j])
+                            j += 1
+                    if j < n and shell_line[j] == '"':
+                        j += 1
+                elif cj == "\\":
+                    if j + 1 < n:
+                        delim_parts.append(shell_line[j + 1])
+                        saw_word = True
+                        j += 2
+                    else:
+                        j += 1
+                else:
+                    delim_parts.append(cj)
+                    saw_word = True
+                    j += 1
+            if saw_word:
+                out.append(("".join(delim_parts), strip_tabs))
             i = j if j > i else i + 2
             continue
         i += 1
@@ -1254,7 +1324,7 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
 def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> list[tuple[int, str]]:
     """Extract `(lineno, shell_line)` entries from every `run:` step in a workflow/action YAML file.
 
-    Heredoc bodies (and their delimiter lines) inside `run: |` blocks are excluded (#53).
+    Heredoc bodies (and their delimiter lines) inside `run: |` blocks are excluded (#53, #55).
     """
     out: list[tuple[int, str]] = []
     lines = raw.splitlines()
@@ -1266,11 +1336,17 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
     other_parent_indent = -1
     other_content_indent: int | None = None
     run_key_re = re.compile(r"^['\"]?run['\"]?\s*:(.*)$")
-    any_block_re = re.compile(r":\s*[|>][-+0-9]*\s*$")
+    any_block_re = re.compile(r":\s*([|>](?:[+-]?\d*|\d*[+-]?))\s*$")
 
     for lineno, line in enumerate(lines, 1):
         if in_run_block:
             if not line.strip():
+                if run_content_indent is not None and heredoc_queue:
+                    delim, strip_tabs = heredoc_queue[0]
+                    shell_empty = line[run_content_indent:] if len(line) >= run_content_indent else ""
+                    cand_empty = shell_empty.lstrip("\t") if strip_tabs else shell_empty
+                    if cand_empty.rstrip("\r") == delim:
+                        heredoc_queue.pop(0)
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if run_content_indent is None:
@@ -1287,7 +1363,7 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
                 if heredoc_queue:
                     delim, strip_tabs = heredoc_queue[0]
                     candidate = shell_line.lstrip("\t") if strip_tabs else shell_line
-                    if candidate.rstrip() == delim:
+                    if candidate.rstrip("\r") == delim:
                         heredoc_queue.pop(0)
                     continue
                 out.append((lineno, shell_line))
@@ -1323,8 +1399,7 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
             continue
 
         cand = stripped.lstrip(" ")
-        dm = re.match(r"^(\s*)-\s+", stripped)
-        parent_indent = len(dm.group(1)) if dm else indent
+        key_indent, _ = _block_key_parent_indent(stripped, indent)
         if cand == "-":
             cand = ""
         elif cand.startswith("- "):
@@ -1333,18 +1408,22 @@ def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> 
         m = run_key_re.match(cand)
         if m:
             raw_val = _strip_node_props(m.group(1).strip())
-            if re.match(r"^[|>][-+0-9]*$", raw_val):
+            ok_blk, explicit_indent = _parse_block_scalar_indicator(raw_val, key_indent)
+            if ok_blk:
                 in_run_block = True
-                run_parent_indent = parent_indent
-                run_content_indent = None
+                run_parent_indent = key_indent
+                run_content_indent = explicit_indent
                 heredoc_queue = []
             else:
                 out.append((lineno, _unquote_uses(raw_val) if raw_val else ""))
             continue
-        if any_block_re.search(stripped):
-            in_other_block = True
-            other_parent_indent = parent_indent
-            other_content_indent = None
+        bm = any_block_re.search(stripped)
+        if bm:
+            ok_blk, explicit_indent = _parse_block_scalar_indicator(bm.group(1), key_indent)
+            if ok_blk:
+                in_other_block = True
+                other_parent_indent = key_indent
+                other_content_indent = explicit_indent
 
     return out
 
@@ -1546,55 +1625,158 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
     return PINNED_KLAW_GOV_REV
 
 
+def _decode_yaml_if_scalar(raw_value: str) -> str:
+    """Decode a single-line YAML scalar for `if:` into the GHA expression string."""
+    s = _strip_node_props(raw_value.strip())
+    if not s:
+        return "null"
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        out: list[str] = []
+        i = 0
+        while i < len(inner):
+            if inner[i] == "\\" and i + 1 < len(inner):
+                nxt = inner[i + 1]
+                esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
+                if nxt in esc_map:
+                    out.append(esc_map[nxt])
+                    i += 2
+                    continue
+                if nxt == "u" and i + 5 < len(inner) and re.fullmatch(r"[0-9a-fA-F]{4}", inner[i + 2 : i + 6]):
+                    out.append(chr(int(inner[i + 2 : i + 6], 16)))
+                    i += 6
+                    continue
+            out.append(inner[i])
+            i += 1
+        return "".join(out)
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
 def _is_static_false_if(raw_value: str) -> bool:
     """True when a GitHub Actions `if:` value is statically false (never runs; #53, #55).
 
-    Beyond the literal `false` / `${{ false }}` forms, boolean compounds that are
-    false for every assignment of their non-literal atoms are recognized with
-    three-valued logic (`false && true`, `false && <expr>`, `!true`,
-    `false || false`); anything not provably false stays reachable (fail closed
-    only on proof, so enabled jobs/steps are never dropped by guesswork).
+    Recognizes YAML/GHA falsy literals (`false`, `0`, `''`, `""`, `null`, `~`, empty),
+    constant equality/inequality comparisons (`1 == 2`, `'a' == 'b'`, `1 != 1`), and
+    boolean compounds that are false for every assignment of their non-literal atoms
+    via three-valued logic; anything not provably false stays reachable.
     """
-    value = _unquote_uses(_strip_node_props(raw_value.strip()))
-    if value.startswith("${{") and value.endswith("}}"):
-        value = value[3:-2].strip()
-    if value.lower() == "false":
+    decoded = _decode_yaml_if_scalar(raw_value).strip()
+    if not decoded:
         return True
-    tokens = re.findall(r"&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|\"[^\"]*\"|\S", value)
+    if decoded.startswith("${{") and decoded.endswith("}}"):
+        decoded = decoded[3:-2].strip()
+        if not decoded:
+            return True
+    low = decoded.lower()
+    if low in ("false", "null", "~"):
+        return True
+
+    token_re = re.compile(
+        r"&&|\|\||==|!=|<=|>=|<|>|!|\(|\)"
+        r"|-?(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+        r"|'(?:''|[^'])*'|\"(?:\\.|[^\"])*\""
+        r"|[A-Za-z_~][A-Za-z0-9_.-]*|\S"
+    )
+    tokens = token_re.findall(decoded)
     pos = 0
 
     def peek() -> str | None:
         return tokens[pos] if pos < len(tokens) else None
 
-    def parse_or() -> bool | None:
+    def gha_truthy(val: tuple[str, Any]) -> bool | None:
+        kind, v = val
+        if kind == "unknown":
+            return None
+        if kind == "bool":
+            return bool(v)
+        if kind == "null":
+            return False
+        if kind == "num":
+            return v != 0.0
+        if kind == "str":
+            return len(v) > 0
+        return None
+
+    def gha_num_coerce(val: tuple[str, Any]) -> float | None:
+        kind, v = val
+        if kind == "num":
+            return float(v)
+        if kind == "bool":
+            return 1.0 if v else 0.0
+        if kind == "null":
+            return 0.0
+        if kind == "str":
+            s = v.strip()
+            if not s:
+                return 0.0
+            try:
+                return float(int(s, 16)) if s.lower().startswith(("0x", "-0x")) else float(s)
+            except ValueError:
+                return float("nan")
+        return None
+
+    def gha_eq(left: tuple[str, Any], right: tuple[str, Any]) -> bool | None:
+        if left[0] == "unknown" or right[0] == "unknown":
+            return None
+        if left[0] == right[0]:
+            if left[0] == "str":
+                return left[1].lower() == right[1].lower()
+            return left[1] == right[1]
+        ln = gha_num_coerce(left)
+        rn = gha_num_coerce(right)
+        if ln is None or rn is None or ln != ln or rn != rn:
+            return False
+        return ln == rn
+
+    def parse_or() -> tuple[str, Any]:
         nonlocal pos
-        left = parse_and()
+        left = gha_truthy(parse_and())
         while peek() == "||":
             pos += 1
-            right = parse_and()
-            left = False if left is False and right is False else (
-                True if left is True or right is True else None
+            right = gha_truthy(parse_and())
+            left = (
+                False
+                if left is False and right is False
+                else (True if left is True or right is True else None)
             )
-        return left
+        return ("unknown", None) if left is None else ("bool", left)
 
-    def parse_and() -> bool | None:
+    def parse_and() -> tuple[str, Any]:
         nonlocal pos
-        left = parse_unary()
+        left = gha_truthy(parse_cmp())
         while peek() == "&&":
             pos += 1
-            right = parse_unary()
-            left = False if left is False or right is False else (
-                True if left is True and right is True else None
+            right = gha_truthy(parse_cmp())
+            left = (
+                False
+                if left is False or right is False
+                else (True if left is True and right is True else None)
             )
+        return ("unknown", None) if left is None else ("bool", left)
+
+    def parse_cmp() -> tuple[str, Any]:
+        nonlocal pos
+        left = parse_unary()
+        while peek() in ("==", "!=", "<", "<=", ">", ">="):
+            op = peek()
+            pos += 1
+            right = parse_unary()
+            if op in ("==", "!="):
+                eq = gha_eq(left, right)
+                left = ("unknown", None) if eq is None else ("bool", eq if op == "==" else not eq)
+            else:
+                left = ("unknown", None)
         return left
 
-    def parse_unary() -> bool | None:
+    def parse_unary() -> tuple[str, Any]:
         nonlocal pos
         tok = peek()
         if tok == "!":
             pos += 1
-            inner = parse_unary()
-            return None if inner is None else not inner
+            inner = gha_truthy(parse_unary())
+            return ("unknown", None) if inner is None else ("bool", not inner)
         if tok == "(":
             pos += 1
             inner = parse_or()
@@ -1602,17 +1784,27 @@ def _is_static_false_if(raw_value: str) -> bool:
                 pos += 1
             return inner
         if tok is None:
-            return None
+            return ("unknown", None)
         pos += 1
-        if tok.lower() == "false":
-            return False
-        if tok.lower() == "true":
-            return True
-        # Any other atom (context dereference, function call, comparison operand,
-        # string/number literal) is unknown; consume a following comparison tail
-        # (`== 'x'`, `> 1`, function-call parentheses, ...) so operators above it
-        # still parse in order.
-        while peek() is not None and peek() not in ("&&", "||", ")"):
+        tlow = tok.lower()
+        if tlow == "false":
+            return ("bool", False)
+        if tlow == "true":
+            return ("bool", True)
+        if tlow in ("null", "~"):
+            return ("null", None)
+        if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
+            return ("str", tok[1:-1].replace("''", "'"))
+        if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+            return ("str", _decode_yaml_if_scalar(tok))
+        if re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", tok):
+            try:
+                num = float(int(tok, 16)) if tlow.startswith(("0x", "-0x")) else float(tok)
+                return ("num", num)
+            except ValueError:
+                pass
+        # Context dereference, function call, or unquoted expression tail: consume atom/call chain.
+        while peek() is not None and peek() not in ("&&", "||", "==", "!=", "<", "<=", ">", ">=", ")"):
             if peek() == "(":
                 depth = 0
                 while peek() is not None:
@@ -1627,30 +1819,109 @@ def _is_static_false_if(raw_value: str) -> bool:
                     pos += 1
                 continue
             pos += 1
-        return None
+        return ("unknown", None)
 
     if not tokens:
-        return False
-    result = parse_or()
+        return True
+    result = gha_truthy(parse_or())
     return result is False and pos == len(tokens)
+
+
+def _consume_yaml_quoted_scalar(
+    raw_lines: list[str], start_idx: int, start_text: str
+) -> tuple[str | None, list[int]]:
+    """Consume a single- or multi-line YAML quoted scalar starting at `start_text[0]`."""
+    q = start_text[0]
+    extra_linenos: list[int] = []
+    segments: list[str] = []
+    cur_chars: list[str] = []
+    line_idx = start_idx
+    s = start_text
+    pos = 1
+    while True:
+        n = len(s)
+        escaped_newline = False
+        while pos < n:
+            ch = s[pos]
+            if q == "'":
+                if ch == "'":
+                    if pos + 1 < n and s[pos + 1] == "'":
+                        cur_chars.append("'")
+                        pos += 2
+                        continue
+                    rest = strip_yaml_comment(s[pos + 1 :]).strip()
+                    if rest:
+                        return None, extra_linenos
+                    segments.append("".join(cur_chars))
+                    return "".join(segments), extra_linenos
+                cur_chars.append(ch)
+                pos += 1
+            else:
+                if ch == "\\":
+                    if pos + 1 >= n:
+                        escaped_newline = True
+                        pos += 1
+                        break
+                    nxt = s[pos + 1]
+                    esc_map = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " "}
+                    if nxt in esc_map:
+                        cur_chars.append(esc_map[nxt])
+                        pos += 2
+                        continue
+                    if nxt == "u" and pos + 5 < n and re.fullmatch(r"[0-9a-fA-F]{4}", s[pos + 2 : pos + 6]):
+                        cur_chars.append(chr(int(s[pos + 2 : pos + 6], 16)))
+                        pos += 6
+                        continue
+                    cur_chars.append(nxt)
+                    pos += 2
+                    continue
+                if ch == '"':
+                    rest = strip_yaml_comment(s[pos + 1 :]).strip()
+                    if rest:
+                        return None, extra_linenos
+                    segments.append("".join(cur_chars))
+                    return "".join(segments), extra_linenos
+                cur_chars.append(ch)
+                pos += 1
+        seg = "".join(cur_chars)
+        if line_idx > start_idx:
+            seg = seg.lstrip(" \t")
+        if not escaped_newline:
+            seg = seg.rstrip(" \t")
+        segments.append(seg)
+        cur_chars = []
+        line_idx += 1
+        if line_idx >= len(raw_lines):
+            return None, extra_linenos
+        extra_linenos.append(line_idx + 1)
+        nxt_raw = raw_lines[line_idx]
+        if not nxt_raw.strip():
+            segments.append("\n")
+            s = ""
+            pos = 0
+            continue
+        if not escaped_newline and (not segments or not segments[-1].endswith("\n")):
+            segments.append(" ")
+        s = nxt_raw.lstrip(" \t")
+        pos = 0
 
 
 def _workflow_code_lines_with_if_values(raw: str) -> list[tuple[int, str]]:
     """`_workflow_code_lines` plus surfaced `if:` values hidden by YAML folding (#55).
 
-    Block-scalar (`if: >` / `if: |`) and multiline plain (`if: ${{` / `false }}`)
-    values are invisible to the plain code-line scan, so a statically disabled
-    job/step looked reachable. Each such `if:` is re-emitted as one virtual
-    single-line entry at its header line number (dash prefix preserved) with the
-    folded value, and its body/continuation lines are dropped.
+    Block-scalar (`if: >` / `if: |`), next-line (`if:` + newline + `false`),
+    multiline quoted (`if: "\\n  false"`), and multiline plain (`if: ${{` / `false }}`)
+    values are folded into one virtual single-line entry at the header line number,
+    and their body/continuation lines are dropped.
     """
     raw_lines = raw.splitlines()
     code = dict(_workflow_code_lines(raw))
     if_key_re = re.compile(r"^(\s*)(-\s+)?(?:'if'|\"if\"|if)\s*:\s*(.*)$")
-    block_scalar_re = re.compile(r"^[|>](?:[+-]?\d*|\d*[+-]?)$")
+    raw_if_re = re.compile(r"^(\s*)(-\s+)?(?:'if'|\"if\"|if)\s*:(.*)$")
+    seq_block_re = re.compile(r"^(\s*)-\s+([|>](?:[+-]?\d*|\d*[+-]?))\s*$")
+    any_block_re = re.compile(r":\s*([|>](?:[+-]?\d*|\d*[+-]?))\s*$")
     consumed: set[int] = set()
     virtual: dict[int, str] = {}
-    any_block_re = re.compile(r":\s*[|>](?:[+-]?\d*|\d*[+-]?)\s*$")
     in_block = False
     block_parent_indent = 0
     block_content_indent: int | None = None
@@ -1663,7 +1934,7 @@ def _workflow_code_lines_with_if_values(raw: str) -> list[tuple[int, str]]:
             continue
         indent = len(stripped) - len(stripped.lstrip(" "))
         if in_block:
-            # Inside another key's block scalar (e.g. `run: |` script text): an
+            # Inside another key's block scalar (e.g. `run: |` or `name: |`): an
             # `if:`-looking line there is data, not a job/step condition.
             if block_content_indent is None:
                 if indent > block_parent_indent:
@@ -1675,42 +1946,199 @@ def _workflow_code_lines_with_if_values(raw: str) -> list[tuple[int, str]]:
             else:
                 in_block = False
                 block_content_indent = None
-        m = if_key_re.match(stripped)
-        if not m or not block_scalar_re.match(m.group(3).strip()):
-            if any_block_re.search(stripped):
-                dm = re.match(r"^(\s*)-\s+", stripped)
-                block_parent_indent = len(dm.group(1)) if dm else indent
+
+        sm = seq_block_re.match(stripped)
+        if sm:
+            ok_blk, explicit_indent = _parse_block_scalar_indicator(sm.group(2), len(sm.group(1)))
+            if ok_blk:
+                block_parent_indent = len(sm.group(1))
+                block_content_indent = explicit_indent
                 in_block = True
-                block_content_indent = None
-            if not m:
                 continue
+
+        m = if_key_re.match(stripped)
+        if m is None:
+            bm = any_block_re.search(stripped)
+            if bm:
+                b_key_indent, _ = _block_key_parent_indent(stripped, indent)
+                ok_blk, explicit_indent = _parse_block_scalar_indicator(bm.group(1), b_key_indent)
+                if ok_blk:
+                    block_parent_indent = b_key_indent
+                    block_content_indent = explicit_indent
+                    in_block = True
+            continue
+
         key_indent = len(m.group(1)) + (len(m.group(2)) if m.group(2) else 0)
-        value = m.group(3).strip()
-        is_block = bool(block_scalar_re.match(value))
-        if not is_block and not value:
+        prefix = m.group(1) + (m.group(2) or "")
+        value = _strip_node_props(m.group(3).strip())
+        is_block, explicit_if_indent = _parse_block_scalar_indicator(value, key_indent)
+
+        if is_block:
+            body: list[str] = []
+            body_linenos: list[int] = []
+            blk_indent = explicit_if_indent
+            for j in range(idx + 1, len(raw_lines)):
+                nxt = raw_lines[j]
+                if not nxt.strip():
+                    continue
+                n_indent = len(nxt) - len(nxt.lstrip(" "))
+                if blk_indent is None:
+                    if n_indent <= key_indent:
+                        break
+                    blk_indent = n_indent
+                elif n_indent < blk_indent:
+                    break
+                body.append(nxt.strip())
+                body_linenos.append(j + 1)
+            folded = " ".join(body) if body else "null"
+            virtual[lineno] = f"{prefix}if: {folded}"
+            consumed.update(body_linenos)
             continue
-        if not is_block and value[0] in ("'", '"', "{", "["):
-            continue
-        body: list[str] = []
-        body_linenos: list[int] = []
-        for j in range(idx + 1, len(raw_lines)):
-            nxt = raw_lines[j]
-            if not nxt.strip():
-                continue
-            indent = len(nxt) - len(nxt.lstrip(" "))
-            if indent <= key_indent:
+
+        if not value:
+            # Empty `if:` header (`if:\n  false`, `if:\n  "false"`, or empty `if:` = null).
+            first_j: int | None = None
+            for j in range(idx + 1, len(raw_lines)):
+                nxt_stripped = strip_yaml_comment(raw_lines[j]).rstrip()
+                if not nxt_stripped.strip():
+                    continue
+                n_indent = len(nxt_stripped) - len(nxt_stripped.lstrip(" "))
+                if n_indent > key_indent:
+                    first_j = j
                 break
-            body.append(nxt.strip() if is_block else strip_yaml_comment(nxt).strip())
+            if first_j is None:
+                virtual[lineno] = f"{prefix}if: null"
+                continue
+            first_lstripped = _strip_node_props(raw_lines[first_j].lstrip(" \t"))
+            if first_lstripped and first_lstripped[0] in ("'", '"'):
+                decoded, extra = _consume_yaml_quoted_scalar(raw_lines, first_j, first_lstripped)
+                consumed.add(first_j + 1)
+                consumed.update(extra)
+                virtual[lineno] = f"{prefix}if: {json.dumps(decoded) if decoded is not None else 'false'}"
+                continue
+            body = []
+            body_linenos = []
+            for j in range(first_j, len(raw_lines)):
+                nxt_stripped = strip_yaml_comment(raw_lines[j]).rstrip()
+                if not nxt_stripped.strip():
+                    continue
+                n_indent = len(nxt_stripped) - len(nxt_stripped.lstrip(" "))
+                if n_indent <= key_indent:
+                    break
+                body.append(nxt_stripped.strip())
+                body_linenos.append(j + 1)
+            folded = " ".join(body) if body else "null"
+            virtual[lineno] = f"{prefix}if: {folded}"
+            consumed.update(body_linenos)
+            continue
+
+        if value[0] in ("{", "["):
+            continue
+
+        if value[0] in ("'", '"'):
+            rm = raw_if_re.match(raw_line)
+            raw_tail = _strip_node_props(rm.group(3).lstrip(" \t")) if rm else value
+            decoded, extra = _consume_yaml_quoted_scalar(raw_lines, idx, raw_tail)
+            consumed.update(extra)
+            virtual[lineno] = f"{prefix}if: {json.dumps(decoded) if decoded is not None else 'false'}"
+            continue
+
+        body = []
+        body_linenos = []
+        for j in range(idx + 1, len(raw_lines)):
+            nxt_stripped = strip_yaml_comment(raw_lines[j]).rstrip()
+            if not nxt_stripped.strip():
+                continue
+            n_indent = len(nxt_stripped) - len(nxt_stripped.lstrip(" "))
+            if n_indent <= key_indent:
+                break
+            body.append(nxt_stripped.strip())
             body_linenos.append(j + 1)
         if not body:
             continue
-        folded = " ".join(body) if is_block else f"{value} {' '.join(body)}"
-        prefix = m.group(1) + (m.group(2) or "")
+        folded = f"{value} {' '.join(body)}"
         virtual[lineno] = f"{prefix}if: {folded}"
         consumed.update(body_linenos)
+
     merged = {ln: text for ln, text in code.items() if ln not in consumed}
     merged.update(virtual)
     return sorted(merged.items())
+
+
+def _is_posix_run_shell(shell_val: str | None) -> bool:
+    """True when a GitHub Actions `shell:` setting runs POSIX sh/bash (#55)."""
+    if shell_val is None:
+        return True
+    s = _unquote_uses(_strip_node_props(shell_val.strip()))
+    if not s:
+        return False
+    parts = s.split()
+    prog = parts[0].rsplit("/", 1)[-1]
+    return prog in ("bash", "sh")
+
+
+def _extract_defaults_run_shell(
+    code_lines: list[tuple[int, str]],
+    start_lineno: int,
+    end_lineno: int,
+    defaults_indent: int,
+) -> str | None:
+    """Extract `defaults.run.shell` within `[start_lineno, end_lineno]` at `defaults_indent`."""
+    in_defaults = False
+    in_run = False
+    run_indent: int | None = None
+    shell_indent: int | None = None
+    kv_re = re.compile(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:\s*(.*)$")
+    for lineno, text in code_lines:
+        if lineno < start_lineno or lineno > end_lineno:
+            continue
+        indent = len(text) - len(text.lstrip(" "))
+        stripped = text.strip()
+        if in_defaults and indent <= defaults_indent:
+            in_defaults = False
+            in_run = False
+        if in_run and run_indent is not None and indent <= run_indent:
+            in_run = False
+        m = kv_re.match(stripped)
+        if indent == defaults_indent and m:
+            key = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+            if key == "defaults":
+                tail = m.group(4).strip()
+                if tail.startswith("{"):
+                    fmap = _parse_flow_mapping(tail)
+                    if fmap and "run" in fmap and fmap["run"].strip().startswith("{"):
+                        rmap = _parse_flow_mapping(fmap["run"].strip())
+                        if rmap and "shell" in rmap:
+                            return rmap["shell"]
+                else:
+                    in_defaults = True
+                    in_run = False
+                    run_indent = None
+                    shell_indent = None
+                continue
+        if in_defaults and not in_run and indent > defaults_indent and m:
+            if run_indent is None:
+                run_indent = indent
+            if indent == run_indent:
+                key = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+                if key == "run":
+                    tail = m.group(4).strip()
+                    if tail.startswith("{"):
+                        rmap = _parse_flow_mapping(tail)
+                        if rmap and "shell" in rmap:
+                            return rmap["shell"]
+                    else:
+                        in_run = True
+                        shell_indent = None
+                    continue
+        if in_run and run_indent is not None and indent > run_indent and m:
+            if shell_indent is None:
+                shell_indent = indent
+            if indent == shell_indent:
+                key = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+                if key == "shell":
+                    return m.group(4).strip() or "__non_posix_block_shell__"
+    return None
 
 
 def _parse_workflow_steps(
@@ -1719,8 +2147,9 @@ def _parse_workflow_steps(
     steps_lineno: int,
     steps_indent: int,
     job_end_lineno: int,
+    default_shell: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse step spans (start/end line numbers, statically disabled flag) under a `steps:` key (#53)."""
+    """Parse step spans (start/end line numbers, statically disabled flag, shell) under `steps:` (#53, #55)."""
     steps: list[dict[str, Any]] = []
     dash_indent: int | None = None
     cur: dict[str, Any] | None = None
@@ -1736,14 +2165,24 @@ def _parse_workflow_steps(
                 continue
             dash_indent = indent
         if indent == dash_indent and (stripped == "-" or stripped.startswith("- ")):
-            cur = {"start": lineno, "end": lineno, "map_indent": None, "disabled": False}
+            cur = {
+                "start": lineno,
+                "end": lineno,
+                "map_indent": None,
+                "disabled": False,
+                "shell": default_shell,
+            }
+            dm_step = re.match(r"^(\s*)(-\s+)(.+)$", text)
             rest = stripped[1:].strip()
             if rest.startswith("{"):
                 flow = _parse_flow_mapping(rest)
-                if flow is not None and "if" in flow and _is_static_false_if(flow["if"]):
-                    cur["disabled"] = True
+                if flow is not None:
+                    if "if" in flow and _is_static_false_if(flow["if"]):
+                        cur["disabled"] = True
+                    if "shell" in flow:
+                        cur["shell"] = flow["shell"]
             elif rest:
-                cur["map_indent"] = indent + 2
+                cur["map_indent"] = (len(dm_step.group(1)) + len(dm_step.group(2))) if dm_step else (indent + 2)
                 km = re.match(r"^(?:\"([^\"]*)\"|'([^']*)'|([A-Za-z0-9_.-]+))\s*:\s*(.*)$", rest)
                 if km:
                     key = km.group(1) if km.group(1) is not None else (
@@ -1751,6 +2190,8 @@ def _parse_workflow_steps(
                     )
                     if key == "if" and _is_static_false_if(km.group(4)):
                         cur["disabled"] = True
+                    elif key == "shell":
+                        cur["shell"] = km.group(4).strip() or "__non_posix_block_shell__"
             steps.append(cur)
             continue
         if cur is None:
@@ -1765,6 +2206,8 @@ def _parse_workflow_steps(
                 )
                 if key == "if" and _is_static_false_if(km.group(4)):
                     cur["disabled"] = True
+                elif key == "shell":
+                    cur["shell"] = km.group(4).strip() or "__non_posix_block_shell__"
 
     for i, step in enumerate(steps):
         limit = steps[i + 1]["start"] - 1 if i + 1 < len(steps) else job_end_lineno
@@ -1777,13 +2220,80 @@ def _parse_workflow_steps(
                 break
             end = lineno
         step["end"] = end
+        if not _is_posix_run_shell(step["shell"]):
+            step["disabled"] = True
     return steps
 
 
+def _workflow_on_events(code_lines: list[tuple[int, str]], total_lines: int) -> set[str]:
+    """Extract top-level GitHub Actions `on:` trigger event names (#55)."""
+    events: set[str] = set()
+    on_lineno: int | None = None
+    on_tail = ""
+    on_re = re.compile(r"^(?:'on'|\"on\"|on)\s*:\s*(.*)$")
+    for lineno, text in code_lines:
+        if len(text) - len(text.lstrip(" ")) != 0:
+            continue
+        m = on_re.match(text.strip())
+        if m:
+            on_lineno = lineno
+            on_tail = _strip_node_props(m.group(1).strip())
+            break
+    if on_lineno is None:
+        return events
+    if on_tail:
+        if on_tail.startswith("[") and on_tail.endswith("]"):
+            for item in _split_flow_items(on_tail[1:-1]):
+                ev = _unquote_uses(_strip_node_props(item.strip()))
+                if ev:
+                    events.add(ev)
+        elif on_tail.startswith("{"):
+            fmap = _parse_flow_mapping(on_tail)
+            if fmap is not None:
+                events.update(fmap.keys())
+        else:
+            ev = _unquote_uses(on_tail)
+            if ev:
+                events.add(ev)
+        return events
+
+    on_end = total_lines
+    for lineno, text in code_lines:
+        if lineno > on_lineno and len(text) - len(text.lstrip(" ")) == 0:
+            on_end = lineno - 1
+            break
+    child_indent: int | None = None
+    kv_re = re.compile(r"^(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z0-9_.-]+))\s*:")
+    for lineno, text in code_lines:
+        if lineno <= on_lineno or lineno > on_end:
+            continue
+        indent = len(text) - len(text.lstrip(" "))
+        if indent == 0:
+            break
+        if child_indent is None:
+            child_indent = indent
+        if indent != child_indent:
+            continue
+        stripped = text.strip()
+        if stripped.startswith("- "):
+            ev = _unquote_uses(_strip_node_props(stripped[2:].strip()))
+            if ev:
+                events.add(ev)
+        else:
+            m = kv_re.match(stripped)
+            if m:
+                ev = m.group(1) if m.group(1) is not None else (
+                    m.group(2) if m.group(2) is not None else m.group(3)
+                )
+                events.add(ev)
+    return events
+
+
 def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
-    """Best-effort structural view of the top-level `jobs:` block in a workflow (#53)."""
+    """Best-effort structural view of the top-level `jobs:` block in a workflow (#53, #55)."""
     raw_lines = raw.splitlines()
     code_lines = _workflow_code_lines_with_if_values(raw)
+    wf_default_shell = _extract_defaults_run_shell(code_lines, 1, len(raw_lines), 0)
     jobs_lineno: int | None = None
     for lineno, text in code_lines:
         if len(text) - len(text.lstrip(" ")) == 0 and re.match(r"^['\"]?jobs['\"]?\s*:\s*$", text.strip()):
@@ -1832,6 +2342,8 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
             jobs.append(job)
             continue
         prop_indent = min(len(text) - len(text.lstrip(" ")) for _, text in body)
+        job_shell = _extract_defaults_run_shell(code_lines, start + 1, end, prop_indent)
+        eff_job_shell = job_shell if job_shell is not None else wf_default_shell
         steps_lineno: int | None = None
         for lineno, text in body:
             indent = len(text) - len(text.lstrip(" "))
@@ -1852,15 +2364,82 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
             elif key == "steps" and val == "":
                 steps_lineno = lineno
         if steps_lineno is not None:
-            job["steps"] = _parse_workflow_steps(raw_lines, code_lines, steps_lineno, prop_indent, end)
+            job["steps"] = _parse_workflow_steps(
+                raw_lines, code_lines, steps_lineno, prop_indent, end, eff_job_shell
+            )
         jobs.append(job)
     return jobs
+
+
+def _shell_line_terminates_step(shell_line: str) -> bool:
+    """True when a top-level shell line unconditionally exits/returns/execs (#55)."""
+    raw = shell_line.strip()
+    if not raw or raw.startswith("#"):
+        return False
+    # Split top-level semicolon segments outside quotes and `(...)` subshells.
+    segs: list[str] = []
+    quote: str | None = None
+    paren = 0
+    start = 0
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote is not None:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
+            segs.append(raw[start:i])
+            start = len(raw)
+            break
+        elif ch == ";" and paren == 0:
+            segs.append(raw[start:i])
+            start = i + 1
+        i += 1
+    if start < len(raw):
+        segs.append(raw[start:])
+
+    control_Starters = {"if", "while", "until", "for", "case", "{"}
+    for seg in segs:
+        s = seg.strip()
+        if not s or s.startswith("("):
+            continue
+        if "|" in s and "||" not in s:
+            continue
+        try:
+            toks = shlex.split(s, comments=True)
+        except ValueError:
+            continue
+        if not toks or toks[0] in control_Starters:
+            continue
+        if "&&" not in toks and "||" not in toks:
+            if toks[0] in ("exit", "return", "exec"):
+                return True
+        elif toks[:3] in (["true", "&&", "exit"], [":", "&&", "exit"], ["false", "||", "exit"]):
+            return True
+    return False
 
 
 def _collect_klaw_gov_governance_run_lines(
     raw: str, run_lines: list[tuple[int, str]]
 ) -> set[int]:
-    """Run-line numbers belonging to reachable `governance` job steps in ci.yml (#53)."""
+    """Run-line numbers belonging to reachable `governance` job steps in ci.yml (#53, #55)."""
+    code_lines = _workflow_code_lines_with_if_values(raw)
+    if not {"push", "pull_request"}.issubset(_workflow_on_events(code_lines, len(raw.splitlines()))):
+        return set()
     scoped: set[int] = set()
     for job in _parse_workflow_jobs(raw):
         if job["name"] != "governance" or job["disabled"]:
@@ -1868,9 +2447,11 @@ def _collect_klaw_gov_governance_run_lines(
         for step in job["steps"]:
             if step["disabled"]:
                 continue
-            for lineno, _ in run_lines:
+            for lineno, shell_line in run_lines:
                 if step["start"] <= lineno <= step["end"]:
                     scoped.add(lineno)
+                    if _shell_line_terminates_step(shell_line):
+                        break
     return scoped
 
 
@@ -2481,8 +3062,9 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         # klaw-gov install gate scope: ci.yml governance job reachable step only;
         # decoy workflows, heredoc bodies, and `if: false` text excluded (#53 item 2, INV-03/INV-10).
         def governance_install_step_info(raw: str) -> tuple[int, int, str]:
-            """Locate the reachable governance step running the pinned klaw-gov install (#53)."""
+            """Locate the reachable governance step running the pinned klaw-gov install (#53, #55)."""
             run_lines = _collect_workflow_run_shell_lines(raw, ci_rel, [])
+            gov_lines = _collect_klaw_gov_governance_run_lines(raw, run_lines)
             for job in _parse_workflow_jobs(raw):
                 if job["name"] != "governance" or job["disabled"]:
                     continue
@@ -2490,8 +3072,10 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                     if step["disabled"]:
                         continue
                     for ln, line in run_lines:
-                        if step["start"] <= ln <= step["end"] and _validate_klaw_gov_install_line(
-                            f"{ci_rel}:{ln}", line, []
+                        if (
+                            ln in gov_lines
+                            and step["start"] <= ln <= step["end"]
+                            and _validate_klaw_gov_install_line(f"{ci_rel}:{ln}", line, [])
                         ):
                             return step["start"], step["end"], line
             raise AssertionError(
@@ -2784,6 +3368,369 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "      - name: Install klaw-gov\n"
                 "        if: ${{ github.ref == 'refs/heads/develop' && true }}\n"
                 "        run: {cmd}\n",
+            ),
+        )
+
+        # Round-2 distinct-review findings (#55): BLK-1..3 (next-line/multiline-quoted
+        # `if:`, empty-quoted/punctuation/mixed-escaped heredocs, `run: |2` explicit
+        # block indent) and validNB-1..5 (`exit 0`, `shell: python`, `on:` trigger
+        # scope, non-boolean falsy `if:` literals, M10 `in_block` & M11 `<<-` tab strip).
+        def replace_ci_on_block(d: pathlib.Path, new_on: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            updated = re.sub(
+                r"(?ms)^on:\n(?:  [^\n]*\n)+",
+                new_on,
+                raw,
+                count=1,
+            )
+            if updated == raw:
+                raise AssertionError("self-test seed missing: top-level `on:` block in ci.yml")
+            path.write_text(updated, encoding="utf-8")
+
+        def append_governance_job_trailing_prop(d: pathlib.Path, prop_block: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            for job in _parse_workflow_jobs(raw):
+                if job["name"] == "governance":
+                    lines = raw.splitlines(keepends=True)
+                    lines.insert(job["end"], prop_block)
+                    path.write_text("".join(lines), encoding="utf-8")
+                    return
+            raise AssertionError("self-test seed missing: governance job in ci.yml")
+
+        # BLK-1: next-line `if:\n  false` and multiline quoted `if: "\n  false"` / `if: '\n  false'`
+        expect_fail(
+            "neg_klaw_gov_nextline_job_if",
+            lambda d: insert_governance_job_if(d, "    if:\n      false\n"),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_nextline_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if:\n"
+                "          false\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_multiline_dquote_job_if",
+            lambda d: insert_governance_job_if(d, '    if: "\n      false"\n'),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_multiline_squote_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: '\n"
+                "          false'\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_multiline_dquote_backslash_cont_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                '        if: "fal\\\n'
+                '          se"\n'
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_multiline_dquote_hash_in_string_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                '        if: "\n'
+                "          'a#b' == 'a#b'\"\n"
+                "        run: {cmd}\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_nextline_and_multiline_dquote_true_if",
+            lambda d: (
+                insert_governance_job_if(d, "    if:\n      true\n"),
+                replace_gov_install_step(
+                    d,
+                    "      - name: Install klaw-gov\n"
+                    '        if: "\n'
+                    '          true"\n'
+                    "        run: {cmd}\n",
+                ),
+            ),
+        )
+
+        # BLK-2: empty-quoted (`<<""`, `<<''`) and punctuation-leading (`<< .EOF`, `<< -EOF`) heredocs
+        expect_fail(
+            "neg_klaw_gov_empty_dquote_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                '          cat <<"" > /dev/null\n'
+                "          {cmd}\n"
+                "\n"
+                "          echo done\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_dot_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat << .EOF > /dev/null\n"
+                "          {cmd}\n"
+                "          .EOF\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_dash_word_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat << -EOF > /dev/null\n"
+                "          {cmd}\n"
+                "          -EOF\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_empty_and_punct_heredoc_doc_ignored",
+            lambda d: append_wf(
+                d,
+                "      - name: Document legacy commands in empty and punct heredocs\n"
+                "        run: |\n"
+                "          cat <<'' > /dev/null\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "\n"
+                "          cat << .EOF > /dev/null\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          .EOF\n",
+            ),
+        )
+
+        # BLK-3: multi-escaped / partially-quoted heredoc delimiters & `run: |2` explicit block indent
+        expect_fail(
+            "neg_klaw_gov_multiescaped_heredoc_hides_malformed",
+            lambda d: append_wf(
+                d,
+                "      - name: Multi-escaped heredoc terminator truncation\n"
+                "        run: |\n"
+                "          cat <<\\E\\O\\F > /dev/null\n"
+                "          doc\n"
+                "          EOF\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          E\n",
+            ),
+            "not `--tag`",
+        )
+        expect_fail(
+            "neg_klaw_gov_partial_quoted_heredoc_hides_malformed",
+            lambda d: append_wf(
+                d,
+                "      - name: Partially-quoted heredoc terminator truncation\n"
+                "        run: |\n"
+                "          cat <<E'O'F > /dev/null\n"
+                "          doc\n"
+                "          EOF\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          E\n",
+            ),
+            "not `--tag`",
+        )
+        expect_fail(
+            "neg_klaw_gov_explicit_block_indent_run_pipe2_hides_malformed",
+            lambda d: append_wf(
+                d,
+                "      - name: Explicit block indent step\n"
+                "        run: |2\n"
+                "            python3 scripts/check_guide.py\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n",
+            ),
+            "not `--tag`",
+        )
+        expect_pass(
+            "pos_klaw_gov_explicit_block_indent_run_pipe2_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |2\n"
+                "            echo preparing\n"
+                "          {cmd}\n",
+            ),
+        )
+
+        # validNB-1: `exit 0` before the install line inside `run: |`
+        expect_fail(
+            "neg_klaw_gov_exit_zero_before_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          exit 0\n"
+                "          {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_exit_zero_after_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          {cmd}\n"
+                "          exit 0\n",
+            ),
+        )
+
+        # validNB-2: `shell: python` (step or defaults.run.shell) vs `shell: bash`
+        expect_fail(
+            "neg_klaw_gov_shell_python_step",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        shell: python\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_job_defaults_shell_python",
+            lambda d: insert_governance_job_if(
+                d, "    defaults:\n      run:\n        shell: python\n"
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_shell_bash_overrides_job_defaults",
+            lambda d: (
+                replace_gov_install_step(
+                    d,
+                    "      - name: Install klaw-gov\n"
+                    "        shell: bash\n"
+                    "        run: {cmd}\n",
+                ),
+                insert_governance_job_if(
+                    d, "    defaults:\n      run:\n        shell: python\n"
+                ),
+            ),
+        )
+
+        # validNB-3: top-level `on:` trigger scope (`on: workflow_dispatch` only vs `[push, pull_request]`)
+        expect_fail(
+            "neg_klaw_gov_ci_on_workflow_dispatch_only",
+            lambda d: replace_ci_on_block(d, "on: workflow_dispatch\n"),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_ci_on_push_only_missing_pr",
+            lambda d: replace_ci_on_block(d, "on:\n  push:\n    branches: [develop]\n"),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_ci_on_flow_list_push_and_pr",
+            lambda d: replace_ci_on_block(d, "on: [push, pull_request]\n"),
+        )
+
+        # validNB-4: non-boolean static falsy `if:` literals & constant comparisons
+        expect_fail(
+            "neg_klaw_gov_falsy_zero_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ 0 }}\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_falsy_empty_string_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ '' }}\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_falsy_null_and_const_cmp_job_if",
+            lambda d: insert_governance_job_if(
+                d, "    if: ${{ null || (1 == 2) }}\n"
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_truthy_const_cmp_and_negated_zero_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ (1 == 1) && !0 }}\n"
+                "        run: {cmd}\n",
+            ),
+        )
+
+        # validNB-5: M10 (`in_block` guard at step `map_indent == 8`) & M11 (`<<-` literal tab-indented terminator)
+        expect_pass(
+            "pos_klaw_gov_job_block_scalar_at_step_map_indent_ignored",
+            lambda d: (
+                drop_gov_install_step(d),
+                append_governance_job_trailing_prop(
+                    d,
+                    "      - name: Install klaw-gov at tail\n"
+                    f"        run: {gov_install}\n"
+                    "    name: |\n"
+                    "        if: >\n"
+                    "          false\n",
+                ),
+            ),
+        )
+        expect_fail(
+            "neg_klaw_gov_dash_tab_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<-EOF > /dev/null\n"
+                "          \t{cmd}\n"
+                "          \tEOF\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_dash_tab_heredoc_post_terminator_malformed",
+            lambda d: append_wf(
+                d,
+                "      - name: Tab-stripped heredoc followed by malformed install\n"
+                "        run: |\n"
+                "          cat <<-EOF > /dev/null\n"
+                "          \tdoc\n"
+                "          \tEOF\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n",
+            ),
+            "not `--tag`",
+        )
+        expect_pass(
+            "pos_klaw_gov_dash_tab_heredoc_followed_by_valid_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<-EOF > /dev/null\n"
+                f"          \tcargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          \tEOF\n"
+                "          {cmd}\n",
             ),
         )
         expect_pass(
