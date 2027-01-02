@@ -67,46 +67,60 @@ PINNED_KLAW_GOV_REV = "279ada60fc04653824f82a2191eab00d3f2f5e2d"
 _SPEC_GAP = r"[ \t]*(?:\n[ \t]*)?"  # same line, or exactly one line break
 _SPEC_TAG_TOKEN = r"[0-9A-Za-z][0-9A-Za-z._+-]*"
 KLAW_SPEC_TAG_REF_RES = (
-    # `klaw-spec@v0.1.0`, `klaw-spec.git@v0.1.0`, `` `klaw-spec` @ `v0.1.0` ``,
-    # `klaw-spec@develop`, `klaw-spec@a670d295`
+    # `klaw-spec@v0.1.0`, `klaw-spec.git@v0.1.0`, `klaw-spec/klaw-gov@v0.1.0`,
+    # `` `klaw-spec` @ `v0.1.0` ``, `klaw-spec@develop`, `klaw-spec@a670d295`
     re.compile(
-        rf"klaw-spec(?:\.git)?`?{_SPEC_GAP}@{_SPEC_GAP}`?(?P<tag>{_SPEC_TAG_TOKEN})",
+        rf"klaw-spec(?:\.git)?(?:/[A-Za-z0-9_.-]+)*`?{_SPEC_GAP}@{_SPEC_GAP}`?(?P<tag>{_SPEC_TAG_TOKEN})",
         re.IGNORECASE,
     ),
-    # `` `klaw-spec` (`v0.1.0`) ``, `` `klaw-spec` (`v0.1.0`, deprecated) ``,
-    # `` `klaw-spec`(@v0.1.0) ``, and line-broken parentheses
+    # `` `klaw-spec` (`v0.1.0`) ``, `` `klaw-spec` (`@v0.1.0`) ``,
+    # `` `klaw-spec` (`v0.1.0`, deprecated) ``, `` `klaw-spec`(@v0.1.0) ``,
+    # unbackticked `` `klaw-spec` (develop) ``, and line-broken parentheses
     re.compile(
-        rf"klaw-spec(?:\.git)?`?{_SPEC_GAP}\({_SPEC_GAP}@?{_SPEC_GAP}"
-        rf"(?:`(?P<btag>{_SPEC_TAG_TOKEN})`|(?P<tag>[vV]?\d[0-9A-Za-z._+-]*))",
+        rf"klaw-spec(?:\.git)?(?:/[A-Za-z0-9_.-]+)*`?{_SPEC_GAP}\({_SPEC_GAP}@?{_SPEC_GAP}"
+        rf"(?:`@?(?P<btag>{_SPEC_TAG_TOKEN})`|(?P<tag>(?:[vV]?\d[0-9A-Za-z._+-]*|develop|main|master|HEAD|[0-9a-fA-F]{{7,40}}\b)))",
         re.IGNORECASE,
     ),
     # GitHub URL paths: .../klaw-spec/releases/tag/v0.1.0, .../klaw-spec/tree/v1.0.0,
-    # .../klaw-spec/commit/<sha>
+    # .../klaw-spec/commit/<sha>, .../klaw-spec/archive/refs/heads/develop.tar.gz
     re.compile(
-        rf"klaw-spec(?:\.git)?/(?:releases/tag|releases/download|tree|blob|commit|archive/refs/tags)"
+        rf"klaw-spec(?:\.git)?/(?:releases/tag|releases/download|tree|blob|commit|archive/refs/(?:tags|heads))"
         rf"/`?(?P<tag>{_SPEC_TAG_TOKEN})",
         re.IGNORECASE,
     ),
-    # CLI flags: `... klaw-spec --tag v0.1.0`, `--branch develop`
-    re.compile(
-        rf"(?:--tag|--branch){_SPEC_GAP}(?:=|\s)`?(?P<tag>{_SPEC_TAG_TOKEN})`?",
-        re.IGNORECASE,
-    ),
 )
+KLAW_SPEC_COMPARE_URL_RE = re.compile(
+    rf"klaw-spec(?:\.git)?/compare/`?(?P<base>{_SPEC_TAG_TOKEN}?)\.\.\.?(?P<head>{_SPEC_TAG_TOKEN})",
+    re.IGNORECASE,
+)
+KLAW_SPEC_CLI_FLAG_RE = re.compile(
+    rf"(?P<flag>--tag|--branch|--rev){_SPEC_GAP}(?:=|\s)`?(?P<val>{_SPEC_TAG_TOKEN})`?",
+    re.IGNORECASE,
+)
+_SPEC_ARCHIVE_EXTS = (".tar.gz", ".tgz", ".zip")
 HEX40_REF_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{40}(?![0-9A-Fa-f])")
 # 40-hex revisions explicitly bound to another `owner/repo` reference (`actions/checkout@<sha>`,
-# `` `owner/repo@tag` (`<sha>`) ``) are that repository's pins, not klaw-spec revisions
-# (validNB-1). Anything named `klaw-spec` (with or without an owner, `.git` suffix included)
-# stays in scope and is judged by HEX40_REF_RE.
+# `` `owner/repo@tag` (`<sha>`) ``, `` `owner/repo` (`tag`, `<sha>`) ``, GitHub `/commit/<sha>`
+# URLs, or `--git .../owner/repo ... --rev <sha>`) are that repository's pins, not klaw-spec
+# revisions (validNB-1, validNB-2). Lookbehind includes `/` (`(?<![A-Za-z0-9_./-])`) and every
+# `/`-separated segment is checked so 3-segment `klaw-lean4/klaw-spec/klaw-gov` references never
+# match a suffix after `/` as an independent `owner/repo` and remain judged by HEX40_REF_RE.
+_OTHER_REPO_PREFIX = r"(?<![A-Za-z0-9_./-])(?:https?://github\.com/)?(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
 OTHER_REPO_REV_RES = (
+    re.compile(rf"{_OTHER_REPO_PREFIX}@(?P<rev>[0-9A-Fa-f]{{40}})(?![0-9A-Fa-f])", re.IGNORECASE),
     re.compile(
-        r"(?<![A-Za-z0-9_.-])(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
-        r"@(?P<rev>[0-9A-Fa-f]{40})(?![0-9A-Fa-f])"
+        rf"{_OTHER_REPO_PREFIX}(?:@[0-9A-Za-z._+-]+)?`?{_SPEC_GAP}\({_SPEC_GAP}"
+        rf"(?:`?{_SPEC_TAG_TOKEN}`?{_SPEC_GAP},{_SPEC_GAP})?`?"
+        rf"(?P<rev>[0-9A-Fa-f]{{40}})`?{_SPEC_GAP}\)",
+        re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![A-Za-z0-9_.-])(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
-        rf"(?:@[0-9A-Za-z._+-]+)?`?{_SPEC_GAP}\({_SPEC_GAP}`?"
-        rf"(?P<rev>[0-9A-Fa-f]{{40}})`?{_SPEC_GAP}\)"
+        rf"{_OTHER_REPO_PREFIX}/(?:commit|tree|blob)/(?P<rev>[0-9A-Fa-f]{{40}})(?![0-9A-Fa-f])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_OTHER_REPO_PREFIX}[^\n`]*?--rev{_SPEC_GAP}(?:=|\s)`?(?P<rev>[0-9A-Fa-f]{{40}})(?![0-9A-Fa-f])",
+        re.IGNORECASE,
     ),
 )
 
@@ -1442,32 +1456,103 @@ def _line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _strip_spec_archive_ext(raw_tag: str) -> str:
+    tag = raw_tag.rstrip(".")
+    lower = tag.lower()
+    for ext in _SPEC_ARCHIVE_EXTS:
+        if lower.endswith(ext) and len(tag) > len(ext):
+            return tag[: -len(ext)]
+    return tag
+
+
+def _classify_spec_tag(tag: str) -> str:
+    major = tag.lstrip("vV").split(".", 1)[0]
+    return "stale pre-v2" if major in ("0", "1") else "non-pinned"
+
+
+def _is_hex40(token: str) -> bool:
+    return len(token) == 40 and all(c in "0123456789abcdefABCDEF" for c in token)
+
+
+def _logical_shell_spans(text: str) -> list[tuple[int, str]]:
+    """Return `(start_offset, span_text)` for each logical line (joining `\\`-continued lines)."""
+    spans: list[tuple[int, str]] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        start = pos
+        while True:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                pos = n
+                break
+            line_slice = text[pos:nl].rstrip(" \t\r")
+            pos = nl + 1
+            if not line_slice.endswith("\\"):
+                break
+        spans.append((start, text[start:pos]))
+    return spans
+
+
 def _non_pinned_klaw_spec_refs(text: str) -> list[tuple[int, str, str]]:
     """Return `(lineno, kind, ref)` for each non-pinned `klaw-spec` reference in SPEC.md text.
 
-    Scans the whole document so cross-line parenthetical/`@` spellings are caught; each
-    `(line, ref)` pair is reported once even if the same spelling repeats on that line.
+    Scans the whole document so cross-line parenthetical/`@` spellings, `/compare/` ranges, and
+    `klaw-spec`-scoped CLI flags are caught; each `(line, ref)` pair is reported once even if
+    the same spelling repeats on that line.
     """
     refs: list[tuple[int, str, str]] = []
     seen: set[tuple[int, str]] = set()
+
+    def record(offset: int, tag: str, *, allow_pinned_tag: bool = True) -> None:
+        if allow_pinned_tag and tag == PINNED_KLAW_GOV_TAG:
+            return
+        if _is_hex40(tag):
+            return  # 40-hex revisions are judged by HEX40_REF_RE below (with repo context)
+        lineno = _line_number(text, offset)
+        ref = f"klaw-spec@{tag}"
+        if (lineno, ref) in seen:
+            return
+        seen.add((lineno, ref))
+        refs.append((lineno, _classify_spec_tag(tag), ref))
+
     for pattern in KLAW_SPEC_TAG_REF_RES:
         for match in pattern.finditer(text):
             groups = match.groupdict()
             raw_tag = groups.get("btag") or groups.get("tag")
-            tag = raw_tag.rstrip(".")
-            if tag == PINNED_KLAW_GOV_TAG:
-                continue
-            if len(tag) == 40 and all(c in "0123456789abcdefABCDEF" for c in tag):
-                continue  # 40-hex revisions are judged by HEX40_REF_RE below (with repo context)
-            lineno = _line_number(text, match.start())
-            ref = f"klaw-spec@{tag}"
-            if (lineno, ref) in seen:
-                continue
-            seen.add((lineno, ref))
-            major = tag.lstrip("vV").split(".", 1)[0]
-            kind = "stale pre-v2" if major in ("0", "1") else "non-pinned"
-            refs.append((lineno, kind, ref))
+            tag = _strip_spec_archive_ext(raw_tag)
+            record(match.start(), tag)
+
+    for match in KLAW_SPEC_COMPARE_URL_RE.finditer(text):
+        for group_name in ("base", "head"):
+            tag = _strip_spec_archive_ext(match.group(group_name))
+            record(match.start(group_name), tag)
+
+    for span_start, span in _logical_shell_spans(text):
+        if "klaw-spec" not in span.lower():
+            continue
+        for flag_match in KLAW_SPEC_CLI_FLAG_RE.finditer(span):
+            flag = flag_match.group("flag").lower()
+            val = flag_match.group("val").rstrip(".")
+            flag_offset = span_start + flag_match.start()
+            if flag == "--rev":
+                if not _is_hex40(val):
+                    record(flag_offset, val, allow_pinned_tag=False)
+            else:
+                # `--tag` and `--branch` are mutable even when naming PINNED_KLAW_GOV_TAG (#50).
+                record(flag_offset, val, allow_pinned_tag=False)
+
     return refs
+
+
+def _repo_mentions_klaw_spec(repo: str) -> bool:
+    for seg in repo.split("/"):
+        name = seg.lower()
+        if name.endswith(".git"):
+            name = name[:-4]
+        if name == "klaw-spec":
+            return True
+    return False
 
 
 def _other_repo_rev_offsets(text: str) -> set[int]:
@@ -1475,10 +1560,7 @@ def _other_repo_rev_offsets(text: str) -> set[int]:
     offsets: set[int] = set()
     for pattern in OTHER_REPO_REV_RES:
         for match in pattern.finditer(text):
-            name = match.group("repo").rsplit("/", 1)[-1].lower()
-            if name.endswith(".git"):
-                name = name[:-4]
-            if name != "klaw-spec":
+            if not _repo_mentions_klaw_spec(match.group("repo")):
                 offsets.add(match.start("rev"))
     return offsets
 
@@ -1629,6 +1711,7 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             mutate: Callable[[pathlib.Path], None],
             expect: str | tuple[str, ...],
             spec_errors: int | None = None,
+            expect_ordered: bool = False,
         ) -> None:
             counts["negative"] += 1
             wants = (expect,) if isinstance(expect, str) else tuple(expect)
@@ -1649,6 +1732,13 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                     f"self-test negative control `{case}` failed without expected error {missing!r}: {errs}"
                 )
                 return
+            if expect_ordered:
+                positions = [next(idx for idx, e in enumerate(errs) if want in e) for want in wants]
+                if positions != sorted(positions):
+                    failures.append(
+                        f"self-test negative control `{case}` errors out of line order {positions}: {errs}"
+                    )
+                    return
             if spec_errors is not None:
                 spec_errs = [e for e in errs if e.startswith("SPEC.md")]
                 if len(spec_errs) != spec_errors:
@@ -2529,6 +2619,175 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 f"cargo install klaw-gov --git {PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} --locked --force",
                 1,
             ),
+        )
+        # Round-4 validNB-1: CLI flags must be scoped to klaw-spec lines (no false positives on
+        # other repos), while klaw-spec `--tag v2.0.0` (mutable tag vs `--rev`) and short `--rev`
+        # fail closed; other-repo `/commit/<40hex>` URLs, annotated `(tag, <40hex>)` parens, and
+        # `--git .../owner/repo --rev <40hex>` pass cleanly.
+        expect_pass(
+            "pos_spec_md_other_repo_cli_tag_and_branch",
+            lambda d: append_spec_lines(
+                d,
+                "Build CLI: `cargo install --git https://github.com/klaw-lean4/klaw-lean4 --tag v0.1.0 klaw-tools`",
+                "Clone CLI: `git clone --branch develop https://github.com/klaw-lean4/klaw-web.git`",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_klaw_spec_cli_pinned_rev",
+            lambda d: append_spec_lines(
+                d,
+                f"Gov CLI: `cargo install --locked --force --git {PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} klaw-gov`",
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_40hex_commit_url_annotated_and_cli_rev",
+            lambda d: append_spec_lines(
+                d,
+                "Commit URL: https://github.com/klaw-lean4/klaw-lean4/commit/111111111123456789abcdef0123456789abcdef",
+                "- **Tools**: `klaw-lean4/klaw-lean4` (`v0.1.0`, `222222222223456789abcdef0123456789abcdef`).",
+                "CLI rev: `cargo install --git https://github.com/klaw-lean4/klaw-lean4 --rev 333333333323456789abcdef0123456789abcdef klaw-tools`",
+            ),
+        )
+        expect_fail(
+            "neg_spec_md_cli_tag_even_when_pinned_tag",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} --tag {PINNED_KLAW_GOV_TAG} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@{PINNED_KLAW_GOV_TAG}` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_short_rev",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} --rev 2670d295 klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@2670d295` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_multiline_continuation_branch",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} \\",
+                "  --branch develop klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line + 1}: non-pinned `klaw-spec@develop` reference",
+            spec_errors=1,
+        )
+        # Round-4 validNB-2: 3-segment `klaw-lean4/klaw-spec/<subpath>` 40-hex & tag refs,
+        # `/archive/refs/heads/*.tar.gz`, `/compare/<a>...<b>`, `` `klaw-spec` (`@v0.1.0`) ``, and
+        # unbackticked `` `klaw-spec` (develop) `` must all fail closed.
+        expect_fail(
+            "neg_spec_md_three_segment_klaw_spec_subpath_40hex",
+            lambda d: append_spec_lines(
+                d,
+                "Subpath rev: klaw-lean4/klaw-spec/klaw-gov@2670d2956ed19b6203a64683e5bc88a574944634",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_four_segment_klaw_spec_deep_subpath_40hex",
+            lambda d: append_spec_lines(
+                d,
+                "Deep subpath rev: klaw-lean4/klaw-spec/crates/klaw-gov@2670d2956ed19b6203a64683e5bc88a574944634",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_three_segment_klaw_spec_subpath_tag_and_40hex_paren",
+            lambda d: append_spec_lines(
+                d,
+                "Subpath paren: `klaw-lean4/klaw-spec/klaw-gov@v0.1.0` (`2670d2956ed19b6203a64683e5bc88a574944634`)",
+            ),
+            (
+                f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+                f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+                "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            ),
+            spec_errors=2,
+        )
+        expect_fail(
+            "neg_spec_md_three_segment_klaw_spec_subpath_tag",
+            lambda d: append_spec_lines(d, "Subpath tag: klaw-lean4/klaw-spec/klaw-gov@v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_archive_refs_heads_tarball",
+            lambda d: append_spec_lines(
+                d,
+                "https://github.com/klaw-lean4/klaw-spec/archive/refs/heads/develop.tar.gz",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@develop` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_compare_url_stale_range",
+            lambda d: append_spec_lines(
+                d,
+                "https://github.com/klaw-lean4/klaw-spec/compare/v0.1.0...v1.0.0",
+            ),
+            (
+                f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+                f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v1.0.0` reference",
+            ),
+            spec_errors=2,
+        )
+        expect_fail(
+            "neg_spec_md_parenthetical_backticked_at_tag",
+            lambda d: append_spec_lines(d, "- **Legacy**: `klaw-spec` (`@v0.1.0`)"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_parenthetical_unbackticked_branch",
+            lambda d: append_spec_lines(d, "- **Floating**: `klaw-spec` (develop)"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@develop` reference",
+            spec_errors=1,
+        )
+        # Round-4 validNB-3: kill R3_S1 (`.git` strip in `_repo_mentions_klaw_spec`), R3_S2
+        # (`.lower()` in `_repo_mentions_klaw_spec`), and R3_S3 (`findings.sort` across mixed
+        # 40-hex line followed by tag-ref line).
+        expect_fail(
+            "neg_spec_md_dot_git_attached_non_pinned_40hex",
+            lambda d: append_spec_lines(
+                d,
+                "Dot-git rev: klaw-lean4/klaw-spec.git@2670d2956ed19b6203a64683e5bc88a574944634",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_uppercase_repo_attached_non_pinned_40hex",
+            lambda d: append_spec_lines(
+                d,
+                "Uppercase rev: klaw-lean4/KLAW-SPEC@2670d2956ed19b6203a64683e5bc88a574944634",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_mixed_40hex_then_tag_sorted_by_line",
+            lambda d: append_spec_lines(
+                d,
+                "First line 40hex: 2670d2956ed19b6203a64683e5bc88a574944634",
+                "Second line tag: klaw-lean4/klaw-spec@v0.1.0",
+            ),
+            (
+                f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+                "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+                f"SPEC.md:{spec_append_line + 1}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            ),
+            spec_errors=2,
+            expect_ordered=True,
         )
 
     return failures, counts["negative"], counts["positive"]
