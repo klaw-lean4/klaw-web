@@ -37,7 +37,9 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
-and prove valid additions still pass.
+and prove valid additions still pass. The `klaw-gov` install self-test seeds are
+located and mutated at token level from the live workflow, so equivalent
+`--git=`/`--rev=` reformatting or flag reordering keeps every control effective (#53).
 """
 
 from __future__ import annotations
@@ -1649,6 +1651,29 @@ def _validate_klaw_gov_install_line(where: str, shell_line: str, errors: list[st
     return ok
 
 
+def _find_klaw_gov_install_shell_line(raw: str, rel: str) -> tuple[int, str]:
+    """Locate the single validated `cargo install ... klaw-gov` shell line in a workflow (#53).
+
+    Discovery reuses `_collect_workflow_run_shell_lines` and `_validate_klaw_gov_install_line`
+    so self-test seed mutation never depends on literal flag order or `--flag=value` spelling.
+    """
+    matches: list[tuple[int, str]] = []
+    candidate_errors: list[str] = []
+    for lineno, shell_line in _collect_workflow_run_shell_lines(raw, rel, []):
+        line_errors: list[str] = []
+        if _validate_klaw_gov_install_line(f"{rel}:{lineno}", shell_line, line_errors):
+            matches.append((lineno, shell_line))
+        else:
+            candidate_errors.extend(line_errors)
+    if len(matches) != 1:
+        detail = f"; validator errors: {candidate_errors}" if candidate_errors else ""
+        raise AssertionError(
+            f"mutation seed not found in {rel}: expected exactly 1 valid `cargo install ... klaw-gov` "
+            f"shell line, found {len(matches)}{detail}"
+        )
+    return matches[0]
+
+
 def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
     """Enforce `klaw-gov` `--rev`/`--locked`/`--force` CI pin and `SPEC.md` baseline parity (#50)."""
     wf_dir = root / ".github" / "workflows"
@@ -2321,7 +2346,8 @@ def _parse_workflow_steps(
         end = step["start"]
         for lineno in range(step["start"] + 1, limit + 1):
             line = raw_lines[lineno - 1]
-            if not line.strip():
+            stripped_raw = line.strip()
+            if not stripped_raw or stripped_raw.startswith("#"):
                 continue
             if len(line) - len(line.lstrip(" ")) <= dash_indent:  # type: ignore[operator]
                 break
@@ -4973,95 +4999,619 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             ),
         )
 
-        # klaw-gov rev/--locked/--force & SPEC.md contract controls (#50, INV-03/INV-08/INV-10)
-        gov_install_line = (
-            f"cargo install --locked --force --git {PINNED_KLAW_GOV_REPO} "
-            f"--rev {PINNED_KLAW_GOV_REV} klaw-gov"
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_install",
-            lambda d: replace_in(d / ci_rel, f"        run: {gov_install_line}\n", "        run: echo skip\n", 1),
-            "governance pin gate vacuous",
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_force",
-            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --locked ", 1),
-            "must include `--force`",
-        )
-        expect_fail(
-            "neg_klaw_gov_missing_locked",
-            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --force ", 1),
-            "must include `--locked`",
-        )
-        expect_fail(
-            "neg_klaw_gov_wrong_rev",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--rev {PINNED_KLAW_GOV_REV}",
-                "--rev 2670d2956ed19b6203a64683e5bc88a574944634",
-                1,
+        # klaw-gov rev/--locked/--force & SPEC.md contract controls (#50, INV-03/INV-08/INV-10;
+        # token-level seed mutation from the live ci.yml install line, #53)
+        def mutate_gov_install(
+            d: pathlib.Path,
+            mutate: Callable[[list[str]], list[str] | str],
+        ) -> None:
+            """Rewrite the validated klaw-gov install shell line via token-level mutation (#53)."""
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            lineno, shell_line = _find_klaw_gov_install_shell_line(raw, ci_rel)
+            lines = raw.splitlines(keepends=True)
+            raw_line = lines[lineno - 1]
+            # INV-10 (#53 review item 1): the mutation must land on the executable part of
+            # the line. A trailing YAML comment repeating the install line would otherwise
+            # win the rightmost search, so the mutation would only edit the comment copy.
+            # strip_yaml_comment returns a prefix of raw_line, so offsets stay aligned.
+            # Block-scalar run values keep a hash as literal shell text, so the seed itself
+            # then contains it and the executable region cannot hold it; fall back to the
+            # raw line there. Either way the seed must occur exactly once (fail-closed).
+            #
+            # #53 review item 3 - which "ambiguous" assert is reachable:
+            #   * discovery (`_find_klaw_gov_install_shell_line`) raises when the workflow
+            #     holds != 1 valid install line; that is the reachable ambiguity guard and
+            #     contrast pair 3 (`neg_klaw_gov_duplicate_install_line`) pins it.
+            #   * the `region.count(shell_line) != 1` guard below is a defensive invariant:
+            #     `_validate_klaw_gov_install_line` rejects compound/`&&`-chained run text,
+            #     so one physical line can only yield one occurrence of the parsed seed in
+            #     its own executable region (measured: plain+comment, quoted+comment and
+            #     block-scalar fixtures all give code_cnt/raw_cnt == 1). It is kept
+            #     fail-closed rather than dropped so a future validator admitting a repeated
+            #     seed fails loudly instead of rewriting only the first copy.
+            code_region = strip_yaml_comment(raw_line).rstrip()
+            region = code_region if shell_line in code_region else raw_line
+            idx = region.find(shell_line)
+            if idx < 0 or region.count(shell_line) != 1:
+                raise AssertionError(
+                    f"mutation seed not found in {ci_rel}: line {lineno} does not contain "
+                    "exactly one copy of the parsed shell text"
+                )
+            tokens = shlex.split(shell_line, comments=True)
+            mutated = mutate(tokens)
+            new_shell = shlex.join(mutated) if isinstance(mutated, list) else mutated
+            # If the live line is double-quoted (`run: "..."`), escape any newly introduced
+            # inner double quotes so YAML stays valid under `yaml.safe_load` (validNB-2).
+            prefix_s = raw_line[:idx].lstrip()
+            if (
+                isinstance(mutated, str)
+                and '"' in new_shell
+                and re.search(r'run\s*:\s*"$', prefix_s)
+            ):
+                new_shell = new_shell.replace("\\", "\\\\").replace('"', '\\"')
+            lines[lineno - 1] = raw_line[:idx] + new_shell + raw_line[idx + len(shell_line):]
+            path.write_text("".join(lines), encoding="utf-8")
+
+        def _drop_gov_flag(tokens: list[str], flag: str) -> list[str]:
+            if tokens.count(flag) != 1:
+                raise AssertionError(f"mutation seed missing flag {flag!r}: {tokens!r}")
+            return [tok for tok in tokens if tok != flag]
+
+        def _replace_gov_flag_value(tokens: list[str], flag: str, new_flag: str, new_value: str) -> list[str]:
+            out: list[str] = []
+            replaced = 0
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok == flag:
+                    if i + 1 >= len(tokens):
+                        raise AssertionError(f"mutation seed flag {flag!r} missing value: {tokens!r}")
+                    out.extend([new_flag, new_value])
+                    i += 2
+                    replaced += 1
+                elif tok.startswith(flag + "="):
+                    out.append(f"{new_flag}={new_value}")
+                    i += 1
+                    replaced += 1
+                else:
+                    out.append(tok)
+                    i += 1
+            if replaced != 1:
+                raise AssertionError(f"mutation seed expected exactly 1 {flag!r} flag, found {replaced}: {tokens!r}")
+            return out
+
+        def _reorder_gov_tokens(tokens: list[str]) -> list[str]:
+            alternatives = [
+                [
+                    "cargo",
+                    "install",
+                    "klaw-gov",
+                    f"--git={PINNED_KLAW_GOV_REPO}",
+                    f"--rev={PINNED_KLAW_GOV_REV}",
+                    "--locked",
+                    "--force",
+                ],
+                [
+                    "cargo",
+                    "install",
+                    "--locked",
+                    "--force",
+                    "klaw-gov",
+                    f"--rev={PINNED_KLAW_GOV_REV}",
+                    f"--git={PINNED_KLAW_GOV_REPO}",
+                ],
+            ]
+            for alt in alternatives:
+                if alt != tokens:
+                    return alt
+            raise AssertionError(f"mutation seed has no distinct equivalent reordering: {tokens!r}")
+
+        gov_cases: list[tuple[str, Callable[[pathlib.Path], None], str]] = [
+            (
+                "neg_klaw_gov_missing_install",
+                lambda d: mutate_gov_install(d, lambda _toks: "echo skip"),
+                "governance pin gate vacuous",
             ),
-            f"must pin exact `--rev {PINNED_KLAW_GOV_REV}`",
-        )
-        expect_fail(
-            "neg_klaw_gov_tag_instead_of_rev",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--rev {PINNED_KLAW_GOV_REV}",
-                f"--tag {PINNED_KLAW_GOV_TAG}",
-                1,
+            (
+                "neg_klaw_gov_missing_force",
+                lambda d: mutate_gov_install(d, lambda toks: _drop_gov_flag(toks, "--force")),
+                "must include `--force`",
             ),
-            "not `--tag`",
-        )
-        expect_fail(
-            "neg_klaw_gov_or_true_bypass",
-            lambda d: replace_in(d / ci_rel, gov_install_line, f"{gov_install_line} || true", 1),
-            "standalone simple command",
-        )
-        expect_fail(
-            "neg_klaw_gov_echo_spoof",
-            lambda d: replace_in(d / ci_rel, gov_install_line, f'echo "{gov_install_line}"', 1),
-            "must invoke `cargo install` directly",
-        )
-        expect_fail(
-            "neg_klaw_gov_wrong_repo",
-            lambda d: replace_in(
-                d / ci_rel,
-                f"--git {PINNED_KLAW_GOV_REPO}",
-                "--git https://github.com/example/klaw-spec",
-                1,
+            (
+                "neg_klaw_gov_missing_locked",
+                lambda d: mutate_gov_install(d, lambda toks: _drop_gov_flag(toks, "--locked")),
+                "must include `--locked`",
             ),
-            f"must pin `--git {PINNED_KLAW_GOV_REPO}`",
-        )
-        expect_fail(
-            "neg_spec_md_stale_v0_1_0",
-            lambda d: replace_in(
-                d / "SPEC.md",
-                f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` (`{PINNED_KLAW_GOV_REV}`)",
-                "`klaw-lean4/klaw-spec@v0.1.0`",
-                1,
+            (
+                "neg_klaw_gov_wrong_rev",
+                lambda d: mutate_gov_install(
+                    d,
+                    lambda toks: _replace_gov_flag_value(
+                        toks, "--rev", "--rev", "2670d2956ed19b6203a64683e5bc88a574944634"
+                    ),
+                ),
+                f"must pin exact `--rev {PINNED_KLAW_GOV_REV}`",
             ),
-            "SPEC.md",
-        )
-        expect_fail(
-            "neg_spec_md_rev_drift",
-            lambda d: replace_in(
-                d / "SPEC.md",
-                PINNED_KLAW_GOV_REV,
-                "2670d2956ed19b6203a64683e5bc88a574944634",
-                1,
+            (
+                "neg_klaw_gov_tag_instead_of_rev",
+                lambda d: mutate_gov_install(
+                    d, lambda toks: _replace_gov_flag_value(toks, "--rev", "--tag", PINNED_KLAW_GOV_TAG)
+                ),
+                "not `--tag",
             ),
-            "SPEC.md",
-        )
+            (
+                "neg_klaw_gov_or_true_bypass",
+                lambda d: mutate_gov_install(d, lambda toks: shlex.join(toks) + " || true"),
+                "standalone simple command",
+            ),
+            (
+                "neg_klaw_gov_echo_spoof",
+                lambda d: mutate_gov_install(d, lambda toks: f'echo "{shlex.join(toks)}"'),
+                "must invoke `cargo install` directly",
+            ),
+            (
+                "neg_klaw_gov_wrong_repo",
+                lambda d: mutate_gov_install(
+                    d,
+                    lambda toks: _replace_gov_flag_value(
+                        toks, "--git", "--git", "https://github.com/example/klaw-spec"
+                    ),
+                ),
+                f"must pin `--git {PINNED_KLAW_GOV_REPO}`",
+            ),
+            (
+                "neg_spec_md_stale_v0_1_0",
+                lambda d: replace_in(
+                    d / "SPEC.md",
+                    f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` (`{PINNED_KLAW_GOV_REV}`)",
+                    "`klaw-lean4/klaw-spec@v0.1.0`",
+                    1,
+                ),
+                "SPEC.md",
+            ),
+            (
+                "neg_spec_md_rev_drift",
+                lambda d: replace_in(
+                    d / "SPEC.md",
+                    PINNED_KLAW_GOV_REV,
+                    "2670d2956ed19b6203a64683e5bc88a574944634",
+                    1,
+                ),
+                "SPEC.md",
+            ),
+        ]
+        for case, mutate, expect in gov_cases:
+            expect_fail(case, mutate, expect)
         expect_pass(
             "pos_klaw_gov_reordered_flags",
-            lambda d: replace_in(
-                d / ci_rel,
-                gov_install_line,
-                f"cargo install klaw-gov --git {PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} --locked --force",
-                1,
-            ),
+            lambda d: mutate_gov_install(d, _reorder_gov_tokens),
         )
+
+        # INV-10 regression control (#53): equivalent `--git=`/`--rev=` reformatting of the live
+        # ci.yml install line must not break seed discovery (previously 9 `mutation seed not found`
+        # failures); every gov install negative control must still be killed on that base.
+        reformat_base = base / "pos_klaw_gov_reformatted_seed"
+        try:
+            shutil.copytree(pos_dir, reformat_base)
+            mutate_gov_install(reformat_base, _reorder_gov_tokens)
+            reformatted_raw = (reformat_base / ci_rel).read_text(encoding="utf-8")
+            _, reformatted_shell = _find_klaw_gov_install_shell_line(reformatted_raw, ci_rel)
+            if "--git=" not in reformatted_shell or "--rev=" not in reformatted_shell:
+                raise AssertionError(
+                    f"reformatted seed did not yield `--git=`/`--rev=` tokens: {reformatted_shell!r}"
+                )
+            reformatted_root_errs = check_root(reformat_base)
+            if reformatted_root_errs:
+                raise AssertionError(f"equivalent reformatted install line must pass: {reformatted_root_errs}")
+        except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+            failures.append(f"self-test positive control `pos_klaw_gov_reformatted_seed` failed: {exc}")
+        else:
+            reformatted_neg_ran = 0
+            for case, mutate, expect in gov_cases:
+                if not case.startswith("neg_klaw_gov_"):
+                    continue
+                reformatted_neg_ran += 1
+                counts["negative"] += 1
+                reformat_case = base / f"reformat_{case}"
+                try:
+                    shutil.copytree(reformat_base, reformat_case)
+                    mutate(reformat_case)
+                except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` mutation failed: {exc}"
+                    )
+                    continue
+                errs = check_root(reformat_case)
+                if not errs:
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` unexpectedly passed"
+                    )
+                elif not any(expect in e for e in errs):
+                    failures.append(
+                        f"self-test reformatted-seed control `{case}` failed without expected error "
+                        f"{expect!r}: {errs}"
+                    )
+            if reformatted_neg_ran != 8:
+                failures.append(
+                    f"self-test reformatted-seed control expected 8 neg_klaw_gov_* cases, ran {reformatted_neg_ran}"
+                )
+            counts["positive"] += 1
+
+        # Canonical synthetic step templates for the three contrast-pair fixtures below.
+        # They replace the whole live install step span so the fixtures do not depend on how
+        # ci.yml spells that step: unquoted/quoted inline `run:`, block-scalar `run: |`,
+        # compact `- run:`, flow mapping `- {...}`, or an existing trailing comment copy
+        # (BLK-1, #53 review).
+        gov_tokens = [
+            "cargo",
+            "install",
+            "--locked",
+            "--force",
+            "--git",
+            PINNED_KLAW_GOV_REPO,
+            "--rev",
+            PINNED_KLAW_GOV_REV,
+            "klaw-gov",
+        ]
+        gov_shell = shlex.join(gov_tokens)
+        gov_comment_step = "{ind}- name: Install klaw-gov\n{ind}  run: {shell}  # {shell}\n"
+        gov_block_step = (
+            "{ind}- name: Install klaw-gov\n"
+            "{ind}  run: |\n"
+            "{ind}    {shell}  # {shell}\n"
+        )
+
+        def _gov_step_span(lines: list[str], lineno: int) -> tuple[int, int, str]:
+            """Return (start, end, indent) of the YAML step containing 1-based `lineno`."""
+            idx = lineno - 1
+            run_indent = len(lines[idx]) - len(lines[idx].lstrip(" "))
+            if lines[idx].lstrip(" ").startswith("- "):
+                step_start = idx
+                step_indent = run_indent
+            else:
+                step_start = -1
+                for j in range(idx - 1, -1, -1):
+                    cand = lines[j]
+                    cand_stripped = cand.lstrip(" ")
+                    if not cand_stripped:
+                        continue
+                    cand_indent = len(cand) - len(cand_stripped)
+                    is_item = cand_stripped.startswith("- ") or cand_stripped.rstrip("\r\n") == "-"
+                    if cand_indent < run_indent and is_item:
+                        step_start = j
+                        break
+                if step_start < 0:
+                    raise AssertionError(f"install step start not found above line {lineno}")
+                step_indent = len(lines[step_start]) - len(lines[step_start].lstrip(" "))
+            min_end = max(step_start + 1, idx + 1)
+            step_end = min_end
+            while step_end < len(lines):
+                cand = lines[step_end]
+                cand_tok = cand.strip()
+                if not cand_tok or cand_tok.startswith("#"):
+                    step_end += 1
+                    continue
+                if len(cand) - len(cand.lstrip(" ")) <= step_indent:
+                    break
+                step_end += 1
+            while step_end > min_end:
+                tail_tok = lines[step_end - 1].strip()
+                if not tail_tok or tail_tok.startswith("#"):
+                    step_end -= 1
+                else:
+                    break
+            return step_start, step_end, " " * step_indent
+
+        def _replace_gov_step(d: pathlib.Path, template: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            lineno, _shell = _find_klaw_gov_install_shell_line(raw, ci_rel)
+            lines = raw.splitlines(keepends=True)
+            start, end, indent = _gov_step_span(lines, lineno)
+            new_step = template.format(ind=indent, shell=gov_shell)
+            if not new_step.endswith("\n"):
+                new_step += "\n"
+            path.write_text("".join(lines[:start] + [new_step] + lines[end:]), encoding="utf-8")
+
+        # INV-10 regression control (#53 review item 1, BLK-1): duplicating the install line
+        # into a trailing YAML comment must not move seed discovery onto the comment copy.
+        # Positive control: the comment copy leaves the gate green and discovery selects the
+        # executable copy. Negative control: mutating the seed reaches the executable part, so
+        # the --locked control is killed.
+        comment_copy_case = base / "pos_klaw_gov_comment_copy_seed"
+        try:
+            shutil.copytree(pos_dir, comment_copy_case)
+            _replace_gov_step(comment_copy_case, gov_comment_step)
+            comment_ci = comment_copy_case / ci_rel
+            comment_raw = comment_ci.read_text(encoding="utf-8")
+            if comment_raw.count(gov_shell) != 2:
+                raise AssertionError(
+                    "comment-copy fixture must hold the executable line and its comment copy, got "
+                    f"{comment_raw.count(gov_shell)} occurrences"
+                )
+            comment_pos_errs = check_root(comment_copy_case)
+            if comment_pos_errs:
+                raise AssertionError(
+                    f"comment-copy fixture must pass unchanged: {comment_pos_errs}"
+                )
+            comment_shell = _find_klaw_gov_install_shell_line(comment_raw, ci_rel)[1]
+            if comment_shell != gov_shell:
+                raise AssertionError(
+                    "seed discovery must select the executable copy, not the comment: "
+                    f"{comment_shell!r}"
+                )
+            mutate_gov_install(comment_copy_case, lambda toks: _drop_gov_flag(toks, "--locked"))
+            comment_after = comment_ci.read_text(encoding="utf-8")
+            comment_lines = [ln for ln in comment_after.splitlines() if f"# {gov_shell}" in ln]
+            if len(comment_lines) != 1 or "--locked" in comment_lines[0].split("#", 1)[0]:
+                raise AssertionError(
+                    "mutation must reach the executable part of the line: "
+                    f"{comment_after!r}"
+                )
+            comment_neg_errs = check_root(comment_copy_case)
+            if not any("must include" in e and "--locked" in e for e in comment_neg_errs):
+                raise AssertionError(
+                    f"comment-copy negative control must be killed: {comment_neg_errs}"
+                )
+        except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+            failures.append(
+                "self-test comment-copy control `pos_klaw_gov_comment_copy_seed` failed: "
+                f"{exc}"
+            )
+        else:
+            counts["positive"] += 1
+            counts["negative"] += 1
+
+        # INV-10 (#53 review item 1) contrast pair 2: a block-scalar run value keeps a hash
+        # as literal shell text, so the parsed seed itself contains it and the executable
+        # region cannot hold it. The rewrite must fall back to the raw line there instead of
+        # failing closed, and the mutation must still reach the executable copy.
+        block_dir = base / "pos_klaw_gov_block_scalar_hash_seed"
+        try:
+            shutil.copytree(pos_dir, block_dir)
+            _replace_gov_step(block_dir, gov_block_step)
+            block_ci = block_dir / ci_rel
+            block_raw = block_ci.read_text(encoding="utf-8")
+            _, block_shell = _find_klaw_gov_install_shell_line(block_raw, ci_rel)
+            if block_shell != f"{gov_shell}  # {gov_shell}":
+                raise AssertionError(
+                    f"block-scalar seed must keep the literal hash: {block_shell!r}"
+                )
+            block_errors = check_root(block_dir)
+            if block_errors:
+                raise AssertionError(
+                    f"block-scalar install with literal hash must still pass: {block_errors}"
+                )
+            mutate_gov_install(block_dir, lambda toks: _drop_gov_flag(toks, "--locked"))
+            block_mutated = check_root(block_dir)
+            if not any("must include" in e and "--locked" in e for e in block_mutated):
+                raise AssertionError(
+                    f"block-scalar --locked drop must be killed: {block_mutated}"
+                )
+        except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+            failures.append(
+                "self-test block-scalar control `pos_klaw_gov_block_scalar_hash_seed` failed: "
+                f"{exc}"
+            )
+        else:
+            counts["positive"] += 1
+            counts["negative"] += 1
+
+        # INV-10 (#53 review item 3) contrast pair 3: the reachable ambiguity guard is the
+        # discovery-time "expected exactly 1 valid install line" assert. Duplicating the
+        # whole install step must make seed discovery fail closed instead of silently
+        # rewriting whichever copy it happened to pick.
+        def _assert_duplicate_install_found_2(dup_test_raw: str) -> None:
+            try:
+                dup_found = _find_klaw_gov_install_shell_line(dup_test_raw, ci_rel)
+            except AssertionError as exc:
+                if "expected exactly 1 valid" not in str(exc) or "found 2" not in str(exc):
+                    raise AssertionError(
+                        "duplicate install line must fail closed on the ambiguity guard: "
+                        f"{exc}"
+                    ) from exc
+            else:
+                raise AssertionError(
+                    f"duplicate install line must not resolve to a single seed: {dup_found!r}"
+                )
+
+        dup_dir = base / "neg_klaw_gov_duplicate_install_line"
+        try:
+            shutil.copytree(pos_dir, dup_dir)
+            dup_ci = dup_dir / ci_rel
+            dup_raw = dup_ci.read_text(encoding="utf-8")
+            dup_lines = dup_raw.splitlines(keepends=True)
+            dup_lineno, _dup_shell = _find_klaw_gov_install_shell_line(dup_raw, ci_rel)
+            step_start, step_end, _step_indent = _gov_step_span(dup_lines, dup_lineno)
+            dup_step_text = "".join(dup_lines[step_start:step_end])
+            if not dup_step_text.endswith("\n"):
+                dup_step_text += "\n"
+            dup_ci.write_text(
+                "".join(dup_lines[:step_end])
+                + dup_step_text
+                + "".join(dup_lines[step_end:]),
+                encoding="utf-8",
+            )
+            dup_raw = dup_ci.read_text(encoding="utf-8")
+            _assert_duplicate_install_found_2(dup_raw)
+        except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
+            failures.append(
+                "self-test duplicate-install control `neg_klaw_gov_duplicate_install_line` failed: "
+                f"{exc}"
+            )
+        else:
+            counts["negative"] += 1
+
+        # Round-3 validNB-1 & validNB-2 (#issuecomment-8305120980):
+        # 1) C16: pure YAML comment at `indent <= step_indent` inside the install step must not
+        #    truncate `_gov_step_span` above `run:` (leaving an orphaned second install line).
+        # 2) C7 compact `- run: <shell>` and C8 flow `- {name: ..., run: "..."}` must work cleanly
+        #    through `_gov_step_span` / `_replace_gov_step` (kills M1 `startswith("- ")` branch).
+        # 3) C1/C8 outer double-quoted `run: "<shell>"` must escape inner quotes on
+        #    `neg_klaw_gov_echo_spoof` so YAML stays valid while `check_root` rejects it.
+        # 4) Triple-install ambiguity (`found 3` vs `found 2`) must be rejected by the exact
+        #    `found 2` check in `neg_klaw_gov_duplicate_install_line` (kills M8).
+        c16_step = (
+            "{ind}- name: Install klaw-gov\n"
+            "{ind}# comment at step_indent inside step\n"
+            "{ind}  run: {shell}\n"
+        )
+        c7_compact_step = "{ind}- run: {shell}\n"
+        c1_dquoted_step = '{ind}- name: Install klaw-gov\n{ind}  run: "{shell}"\n'
+        c8_flow_step = '{ind}- {{name: "Install klaw-gov", run: "{shell}"}}\n'
+        for form_name, form_tpl, is_dquoted in (
+            ("pos_klaw_gov_c16_inner_step_indent_comment", c16_step, False),
+            ("pos_klaw_gov_c7_compact_dash_run_step", c7_compact_step, False),
+            ("pos_klaw_gov_c1_double_quoted_echo_spoof_yaml", c1_dquoted_step, True),
+            ("pos_klaw_gov_c8_flow_double_quoted_echo_spoof_yaml", c8_flow_step, True),
+        ):
+            form_dir = base / form_name
+            try:
+                shutil.copytree(pos_dir, form_dir)
+                _replace_gov_step(form_dir, form_tpl)
+                if check_root(form_dir):
+                    raise AssertionError(f"{form_name} baseline check_root failed: {check_root(form_dir)}")
+                if not is_dquoted:
+                    # Re-replacing from the form exercises `_gov_step_span` on C16 and C7 (`- run:`),
+                    # and calling `_find_klaw_gov_install_shell_line` verifies zero orphaned duplicate
+                    # `run:` line remained behind (kills VNB1_C16 and VNB2_M1).
+                    _replace_gov_step(form_dir, gov_comment_step)
+                    if check_root(form_dir):
+                        raise AssertionError(
+                            f"{form_name} post-_replace_gov_step had orphaned/invalid lines: {check_root(form_dir)}"
+                        )
+                    _find_klaw_gov_install_shell_line(
+                        (form_dir / ci_rel).read_text(encoding="utf-8"), ci_rel
+                    )
+                else:
+                    if form_name == "pos_klaw_gov_c8_flow_double_quoted_echo_spoof_yaml":
+                        c8_span_dir = base / "pos_klaw_gov_c8_flow_span_replace"
+                        shutil.copytree(form_dir, c8_span_dir)
+                        _replace_gov_step(c8_span_dir, gov_comment_step)
+                        if check_root(c8_span_dir):
+                            raise AssertionError(
+                                f"{form_name} post-_replace_gov_step had orphaned/invalid lines: {check_root(c8_span_dir)}"
+                            )
+                        _find_klaw_gov_install_shell_line(
+                            (c8_span_dir / ci_rel).read_text(encoding="utf-8"), ci_rel
+                        )
+                    mutate_gov_install(form_dir, lambda toks: f'echo "{shlex.join(toks)}"')
+                    mut_raw = (form_dir / ci_rel).read_text(encoding="utf-8")
+                    if 'run: "echo \\"' not in mut_raw:
+                        raise AssertionError(
+                            f"double-quoted `run:` must escape inner quotes on echo spoof: {mut_raw!r}"
+                        )
+                    try:
+                        import yaml as _yaml  # type: ignore[import-untyped]
+                    except ImportError:
+                        pass
+                    else:
+                        _yaml.safe_load(mut_raw)
+                    echo_errs = check_root(form_dir)
+                    if not any("must invoke `cargo install` directly" in e for e in echo_errs):
+                        raise AssertionError(f"double-quoted echo spoof must fail closed: {echo_errs}")
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"self-test step-form control `{form_name}` failed: {exc}")
+            else:
+                counts["positive"] += 1
+                if is_dquoted:
+                    counts["negative"] += 1
+
+        # Round-4 validNB-1 (#issuecomment-8309116644):
+        # Pure YAML comment lines at `indent <= step_indent` (including column 0) AFTER `run:`
+        # followed by a further step key (`env:`) must not truncate `_gov_step_span`, while
+        # trailing inter-step comment headers after the step's last real key must not be swallowed.
+        c16b_post_run_comment_step = (
+            "{ind}- name: Install klaw-gov\n"
+            "{ind}  run: {shell}\n"
+            "{ind}# comment at step_indent after run\n"
+            "# comment at column 0 after run\n"
+            "{ind}  env:\n"
+            '{ind}    KLAW_GOV_STEP_SPAN_SENTINEL: "1"\n'
+            "{ind}# trailing inter-step comment header must be preserved\n"
+        )
+        c16b_dir = base / "pos_klaw_gov_c16b_post_run_comment_before_step_key"
+        try:
+            shutil.copytree(pos_dir, c16b_dir)
+            _replace_gov_step(c16b_dir, c16b_post_run_comment_step)
+            c16b_ci = c16b_dir / ci_rel
+            c16b_seeded = c16b_ci.read_text(encoding="utf-8")
+            try:
+                import yaml as _yaml  # type: ignore[import-untyped]
+            except ImportError:
+                _yaml = None
+            if _yaml is not None:
+                _yaml.safe_load(c16b_seeded)
+            if check_root(c16b_dir):
+                raise AssertionError(
+                    f"c16b post-run comment fixture baseline check_root failed: {check_root(c16b_dir)}"
+                )
+            _replace_gov_step(c16b_dir, c8_flow_step)
+            c16b_replaced = c16b_ci.read_text(encoding="utf-8")
+            if "KLAW_GOV_STEP_SPAN_SENTINEL" in c16b_replaced:
+                raise AssertionError(
+                    "post-`run:` comment truncated `_gov_step_span` and left trailing `env:` orphaned"
+                )
+            if "# trailing inter-step comment header must be preserved" not in c16b_replaced:
+                raise AssertionError(
+                    "`_gov_step_span` swallowed the trailing inter-step comment header"
+                )
+            if _yaml is not None:
+                _yaml.safe_load(c16b_replaced)
+            if check_root(c16b_dir):
+                raise AssertionError(
+                    f"c16b post-replace check_root failed: {check_root(c16b_dir)}"
+                )
+            _find_klaw_gov_install_shell_line(c16b_replaced, ci_rel)
+            mutate_gov_install(c16b_dir, lambda toks: _drop_gov_flag(toks, "--locked"))
+            if _yaml is not None:
+                _yaml.safe_load(c16b_ci.read_text(encoding="utf-8"))
+            c16b_neg_errs = check_root(c16b_dir)
+            if not any("must include" in e and "--locked" in e for e in c16b_neg_errs):
+                raise AssertionError(
+                    f"c16b post-replace `--locked` negative control must be killed: {c16b_neg_errs}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            failures.append(
+                "self-test post-run comment span control "
+                f"`pos_klaw_gov_c16b_post_run_comment_before_step_key` failed: {exc}"
+            )
+        else:
+            counts["positive"] += 1
+            counts["negative"] += 1
+
+        # Verify `found 2` vs `found 3` specificity on `_assert_duplicate_install_found_2` (kills M8).
+        triple_dir = base / "neg_klaw_gov_triple_install_line_count_check"
+        try:
+            shutil.copytree(pos_dir, triple_dir)
+            triple_ci = triple_dir / ci_rel
+            t_raw = triple_ci.read_text(encoding="utf-8")
+            t_lines = t_raw.splitlines(keepends=True)
+            t_lineno, _ = _find_klaw_gov_install_shell_line(t_raw, ci_rel)
+            t_start, t_end, _ = _gov_step_span(t_lines, t_lineno)
+            t_step = "".join(t_lines[t_start:t_end])
+            if not t_step.endswith("\n"):
+                t_step += "\n"
+            triple_ci.write_text(
+                "".join(t_lines[:t_end]) + t_step + t_step + "".join(t_lines[t_end:]),
+                encoding="utf-8",
+            )
+            try:
+                _assert_duplicate_install_found_2(triple_ci.read_text(encoding="utf-8"))
+            except AssertionError as exc:
+                if "found 3" not in str(exc):
+                    raise AssertionError(
+                        f"triple install line must be rejected by `found 2` check with `found 3`: {exc}"
+                    ) from exc
+            else:
+                raise AssertionError("triple install line unexpectedly passed `found 2` check")
+        except Exception as exc:  # noqa: BLE001
+            failures.append(
+                f"self-test triple-install control `neg_klaw_gov_triple_install_line_count_check` failed: {exc}"
+            )
+        else:
+            counts["negative"] += 1
 
     return failures, counts["negative"], counts["positive"]
 
