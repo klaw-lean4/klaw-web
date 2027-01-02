@@ -2670,64 +2670,151 @@ def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
     return jobs
 
 
-def _shell_line_terminates_step(shell_line: str) -> bool:
-    """True when a top-level shell line unconditionally exits/returns/execs (#55)."""
-    raw = shell_line.strip()
-    if not raw or raw.startswith("#"):
-        return False
-    # Split top-level semicolon segments outside quotes and `(...)` subshells.
-    segs: list[str] = []
-    quote: str | None = None
-    paren = 0
-    start = 0
+_SHELL_COMPOUND_OPEN_RE = re.compile(
+    r"^(?:(?:then|do|else)\s+)*(?:if|while|until|for|select|case)\b"
+)
+_SHELL_COMPOUND_CLOSE_RE = re.compile(r"^(?:fi|done|esac)\b")
+_SHELL_CONTROL_STARTERS = frozenset({
+    "if", "then", "elif", "else", "fi",
+    "while", "until", "for", "select", "do", "done",
+    "case", "esac", "{", "}", "function",
+})
+
+
+def _expand_ansi_c_in_seg(seg: str) -> str:
+    """Replace top-level `$'…'`/`$\"…\"` quotes with POSIX literals (#55)."""
+    out: list[str] = []
     i = 0
-    while i < len(raw):
-        ch = raw[i]
+    n = len(seg)
+    quote: str | None = None
+    while i < n:
+        ch = seg[i]
         if quote is not None:
-            if quote == '"' and ch == "\\":
+            out.append(ch)
+            if quote == '"' and ch == "\\" and i + 1 < n:
+                out.append(seg[i + 1])
                 i += 2
                 continue
             if ch == quote:
                 quote = None
             i += 1
             continue
-        if ch == "\\":
+        if ch == "\\" and i + 1 < n:
+            out.extend((ch, seg[i + 1]))
             i += 2
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == "'":
+            dec, i = _decode_ansi_c_quoted(seg, i + 2)
+            out.append("'" + dec.replace("'", "'\"'\"'") + "'")
+            continue
+        if ch == "$" and i + 1 < n and seg[i + 1] == '"':
+            i += 1
             continue
         if ch in ("'", '"'):
             quote = ch
-        elif ch == "(":
-            paren += 1
-        elif ch == ")" and paren > 0:
-            paren -= 1
-        elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
-            segs.append(raw[start:i])
-            start = len(raw)
-            break
-        elif ch == ";" and paren == 0:
-            segs.append(raw[start:i])
-            start = i + 1
+        out.append(ch)
         i += 1
-    if start < len(raw):
-        segs.append(raw[start:])
+    return "".join(out)
 
-    control_Starters = {"if", "while", "until", "for", "case", "{"}
-    for seg in segs:
-        s = seg.strip()
-        if not s or s.startswith("("):
+
+def _shell_seg_term_kind(seg: str) -> str | None:
+    """Return `'hard'` (`exit`/`exec cmd`), `'return'`, or `None` for one segment (#55)."""
+    s = seg.strip()
+    if not s:
+        return None
+    try:
+        toks = shlex.split(_expand_ansi_c_in_seg(s), comments=True)
+    except ValueError:
+        return None
+    args: list[str] = []
+    k = 0
+    while k < len(toks):
+        if re.match(r"^(?:\d*[<>]|&>)", toks[k]):
+            k += 2 if re.fullmatch(r"(?:\d*[<>][>&|]?|&>>?)", toks[k]) else 1
             continue
-        if "|" in s and "||" not in s:
+        args.append(toks[k])
+        k += 1
+    idx = 0
+    while idx < len(args) and (
+        args[idx] == "!" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", args[idx])
+    ):
+        idx += 1
+    if idx >= len(args) or args[idx] in _SHELL_CONTROL_STARTERS:
+        return None
+    if args[idx] in ("builtin", "command"):
+        idx += 1
+        if idx >= len(args):
+            return None
+    cmd = args[idx]
+    if cmd == "exit":
+        return "hard"
+    if cmd == "return":
+        return "return"
+    if cmd == "exec" and idx + 1 < len(args):
+        return "hard"
+    return None
+
+
+def _shell_line_terminates_step(shell_line: str) -> bool:
+    """True when a top-level shell line unconditionally exits/returns/execs (#55)."""
+    raw = shell_line.strip()
+    if not raw or raw.startswith("#"):
+        return False
+    raw_segs = _split_shell_segments(raw, keep_empty=True)
+    lists: list[tuple[list[tuple[str | None, str]], str | None]] = []
+    cur: list[tuple[str | None, str]] = []
+    for op, seg in raw_segs:
+        if op in (";", "&"):
+            lists.append((cur, op))
+            cur = [(None, seg)] if seg else []
+        elif seg:
+            cur.append((None if not cur else op, seg))
+    if cur:
+        lists.append((cur, None))
+
+    compound_depth = 0
+    for items, term_op in lists:
+        if not items:
             continue
-        try:
-            toks = shlex.split(s, comments=True)
-        except ValueError:
+        first_seg = items[0][1]
+        if _SHELL_COMPOUND_OPEN_RE.match(first_seg):
+            compound_depth += 1
             continue
-        if not toks or toks[0] in control_Starters:
+        if _SHELL_COMPOUND_CLOSE_RE.match(first_seg):
+            compound_depth = max(0, compound_depth - 1)
             continue
-        if "&&" not in toks and "||" not in toks:
-            if toks[0] in ("exit", "return", "exec"):
-                return True
-        elif toks[:3] in (["true", "&&", "exit"], [":", "&&", "exit"], ["false", "||", "exit"]):
+        if compound_depth > 0 or term_op == "&":
+            continue
+        pipelines: list[tuple[str | None, list[str]]] = []
+        for op, seg in items:
+            if op == "|" and pipelines:
+                pipelines[-1][1].append(seg)
+            else:
+                pipelines.append((op, [seg]))
+        can_zero = True
+        can_nonzero = False
+        last_idx = len(pipelines) - 1
+        for idx, (op, stages) in enumerate(pipelines):
+            runs_on_zero = idx == 0 or op == "&&"
+            active = can_zero if runs_on_zero else can_nonzero
+            if not active:
+                continue
+            keep_zero = False if runs_on_zero else can_zero
+            keep_nonzero = can_nonzero if runs_on_zero else False
+            single = stages[0] if len(stages) == 1 else None
+            kind = _shell_seg_term_kind(single) if single is not None else None
+            if kind == "hard" or (kind == "return" and idx == last_idx):
+                can_zero = keep_zero
+                can_nonzero = keep_nonzero
+            else:
+                truth = (
+                    False
+                    if kind == "return"
+                    else (_shell_atom_truth(single) if single is not None else None)
+                )
+                can_zero = keep_zero or (truth is not False)
+                can_nonzero = keep_nonzero or (truth is not True)
+        if not can_zero and not can_nonzero:
             return True
     return False
 
@@ -2769,7 +2856,9 @@ def _job_reachable(jobs: list[dict[str, Any]], job: dict[str, Any]) -> bool:
     return runnable(job["name"], frozenset())
 
 
-def _split_shell_segments(raw: str) -> list[tuple[str | None, str]]:
+def _split_shell_segments(
+    raw: str, *, keep_empty: bool = False
+) -> list[tuple[str | None, str]]:
     """Split a shell line into `(operator_before, segment)` at top level (#55).
 
     Splits on `;`, `&&`, `||`, `|`, `&` outside quotes and parentheses;
@@ -2822,7 +2911,7 @@ def _split_shell_segments(raw: str) -> list[tuple[str | None, str]]:
             continue
         i += 1
     segs.append((op, raw[start:i]))
-    return [(o, s.strip()) for o, s in segs if s.strip()]
+    return [(o, s.strip()) for o, s in segs if keep_empty or s.strip()]
 
 
 def _shell_atom_truth(seg: str) -> bool | None:
@@ -4819,6 +4908,59 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                     d, "governance", "    needs: check\n    if: ${{ always() }}\n"
                 ),
                 insert_job_prop(d, "check", "    if: false\n"),
+            ),
+        )
+
+        # Round-4 distinct-review validNB H6 (#55): `and_or` step-terminator
+        # reachability (`exit 0 || true`, `exit 0 && ...`, branching exits,
+        # `exec <cmd>` vs fd-only `exec`, top-level `return` vs `return || true`,
+        # background `&`, pipeline subshell, and prefixed/ANSI-C exit spellings).
+        for case, pre_line in (
+            ("exit_or_true", "exit 0 || true"),
+            ("exit_and_cmd", "exit 0 && echo unreachable"),
+            ("true_and_exit_or_true", "true && exit 0 || true"),
+            ("false_or_exit_and_true", "false || exit 0 && true"),
+            ("both_branches_exit", "echo probe && exit 0 || exit 1"),
+            ("true_and_return", "true && return 0"),
+            ("return_or_exit", "return 0 || exit 0"),
+            ("exec_cmd_or_true", "exec >/dev/null true || echo unreachable"),
+            (
+                "prefixed_ansi_exit_or_true",
+                r"""if false; then echo ok; fi; FOO="a\"$'x" ! builtin $'\x65xit' 0 \$'a' || true""",
+            ),
+            ("command_dollar_dquote_exit", 'command $"exit" 0 || true'),
+        ):
+            expect_fail(
+                f"neg_klaw_gov_h6_{case}_before_install",
+                lambda d, pre_line=pre_line: replace_gov_install_step(
+                    d,
+                    "      - name: Install klaw-gov\n"
+                    "        run: |\n"
+                    f"          {pre_line}\n"
+                    "          {cmd}\n",
+                ),
+                "governance pin gate vacuous",
+            )
+        expect_pass(
+            "pos_klaw_gov_h6_non_terminating_guards_before_install",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          false && exit 0\n"
+                "          true || exit 0\n"
+                "          [ -n \"${SKIP_GOV:-}\" ] && exit 0 || true\n"
+                "          echo probe || exit 1\n"
+                "          (exit 0) || true\n"
+                "          ( exit 0 ) || true\n"
+                "          exit 0 | cat\n"
+                "          exit 0 &\n"
+                "          return 0 || true\n"
+                "          exec 2>&1\n"
+                "          exec > /dev/null\n"
+                "          command -v exit >/dev/null\n"
+                "          if false; then echo skip; exit 0; fi\n"
+                "          {cmd}\n",
             ),
         )
         expect_pass(
