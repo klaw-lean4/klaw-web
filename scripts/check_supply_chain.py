@@ -1194,6 +1194,26 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
             continue
         if ch == "#" and (i == 0 or shell_line[i - 1].isspace()):
             break
+        if shell_line.startswith("$((", i) or shell_line.startswith("((", i):
+            # Arithmetic expansion/command: `<<` is a shift operator, not a heredoc (#55).
+            j = i + 1 if shell_line[i] == "$" else i
+            depth = 0
+            while j < n:
+                cj = shell_line[j]
+                if cj in ("'", '"'):
+                    k = shell_line.find(cj, j + 1)
+                    j = n if k < 0 else k + 1
+                    continue
+                if cj == "(":
+                    depth += 1
+                elif cj == ")":
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            i = j
+            continue
         if shell_line.startswith("<<<", i):
             i += 3
             continue
@@ -1213,12 +1233,13 @@ def _heredoc_delimiters(shell_line: str) -> list[tuple[str, bool]]:
                     delim = shell_line[j + 1:k]
                     j = k + 1
             elif j < n and shell_line[j] == "\\":
-                m = re.match(r"\\([A-Za-z_][A-Za-z0-9_.-]*)", shell_line[j:])
+                m = re.match(r"\\([A-Za-z0-9_][A-Za-z0-9_.-]*)", shell_line[j:])
                 if m:
                     delim = m.group(1)
                     j += len(m.group(0))
             elif j < n:
-                m = re.match(r"[A-Za-z_][A-Za-z0-9_.-]*", shell_line[j:])
+                # Bash accepts digit-leading delimiter words (`cat <<123`); #55.
+                m = re.match(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", shell_line[j:])
                 if m:
                     delim = m.group(0)
                     j += len(delim)
@@ -1526,11 +1547,170 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
 
 
 def _is_static_false_if(raw_value: str) -> bool:
-    """True when a GitHub Actions `if:` value is statically false (never runs; #53)."""
+    """True when a GitHub Actions `if:` value is statically false (never runs; #53, #55).
+
+    Beyond the literal `false` / `${{ false }}` forms, boolean compounds that are
+    false for every assignment of their non-literal atoms are recognized with
+    three-valued logic (`false && true`, `false && <expr>`, `!true`,
+    `false || false`); anything not provably false stays reachable (fail closed
+    only on proof, so enabled jobs/steps are never dropped by guesswork).
+    """
     value = _unquote_uses(_strip_node_props(raw_value.strip()))
     if value.startswith("${{") and value.endswith("}}"):
         value = value[3:-2].strip()
-    return value.lower() == "false"
+    if value.lower() == "false":
+        return True
+    tokens = re.findall(r"&&|\|\||!|\(|\)|[A-Za-z_][A-Za-z0-9_.-]*|'[^']*'|\"[^\"]*\"|\S", value)
+    pos = 0
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def parse_or() -> bool | None:
+        nonlocal pos
+        left = parse_and()
+        while peek() == "||":
+            pos += 1
+            right = parse_and()
+            left = False if left is False and right is False else (
+                True if left is True or right is True else None
+            )
+        return left
+
+    def parse_and() -> bool | None:
+        nonlocal pos
+        left = parse_unary()
+        while peek() == "&&":
+            pos += 1
+            right = parse_unary()
+            left = False if left is False or right is False else (
+                True if left is True and right is True else None
+            )
+        return left
+
+    def parse_unary() -> bool | None:
+        nonlocal pos
+        tok = peek()
+        if tok == "!":
+            pos += 1
+            inner = parse_unary()
+            return None if inner is None else not inner
+        if tok == "(":
+            pos += 1
+            inner = parse_or()
+            if peek() == ")":
+                pos += 1
+            return inner
+        if tok is None:
+            return None
+        pos += 1
+        if tok.lower() == "false":
+            return False
+        if tok.lower() == "true":
+            return True
+        # Any other atom (context dereference, function call, comparison operand,
+        # string/number literal) is unknown; consume a following comparison tail
+        # (`== 'x'`, `> 1`, function-call parentheses, ...) so operators above it
+        # still parse in order.
+        while peek() is not None and peek() not in ("&&", "||", ")"):
+            if peek() == "(":
+                depth = 0
+                while peek() is not None:
+                    if peek() == "(":
+                        depth += 1
+                    elif peek() == ")":
+                        depth -= 1
+                        pos += 1
+                        if depth == 0:
+                            break
+                        continue
+                    pos += 1
+                continue
+            pos += 1
+        return None
+
+    if not tokens:
+        return False
+    result = parse_or()
+    return result is False and pos == len(tokens)
+
+
+def _workflow_code_lines_with_if_values(raw: str) -> list[tuple[int, str]]:
+    """`_workflow_code_lines` plus surfaced `if:` values hidden by YAML folding (#55).
+
+    Block-scalar (`if: >` / `if: |`) and multiline plain (`if: ${{` / `false }}`)
+    values are invisible to the plain code-line scan, so a statically disabled
+    job/step looked reachable. Each such `if:` is re-emitted as one virtual
+    single-line entry at its header line number (dash prefix preserved) with the
+    folded value, and its body/continuation lines are dropped.
+    """
+    raw_lines = raw.splitlines()
+    code = dict(_workflow_code_lines(raw))
+    if_key_re = re.compile(r"^(\s*)(-\s+)?(?:'if'|\"if\"|if)\s*:\s*(.*)$")
+    block_scalar_re = re.compile(r"^[|>](?:[+-]?\d*|\d*[+-]?)$")
+    consumed: set[int] = set()
+    virtual: dict[int, str] = {}
+    any_block_re = re.compile(r":\s*[|>](?:[+-]?\d*|\d*[+-]?)\s*$")
+    in_block = False
+    block_parent_indent = 0
+    block_content_indent: int | None = None
+    for idx, raw_line in enumerate(raw_lines):
+        lineno = idx + 1
+        if lineno in consumed:
+            continue
+        stripped = strip_yaml_comment(raw_line).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+        if in_block:
+            # Inside another key's block scalar (e.g. `run: |` script text): an
+            # `if:`-looking line there is data, not a job/step condition.
+            if block_content_indent is None:
+                if indent > block_parent_indent:
+                    block_content_indent = indent
+                    continue
+                in_block = False
+            elif indent >= block_content_indent:
+                continue
+            else:
+                in_block = False
+                block_content_indent = None
+        m = if_key_re.match(stripped)
+        if not m or not block_scalar_re.match(m.group(3).strip()):
+            if any_block_re.search(stripped):
+                dm = re.match(r"^(\s*)-\s+", stripped)
+                block_parent_indent = len(dm.group(1)) if dm else indent
+                in_block = True
+                block_content_indent = None
+            if not m:
+                continue
+        key_indent = len(m.group(1)) + (len(m.group(2)) if m.group(2) else 0)
+        value = m.group(3).strip()
+        is_block = bool(block_scalar_re.match(value))
+        if not is_block and not value:
+            continue
+        if not is_block and value[0] in ("'", '"', "{", "["):
+            continue
+        body: list[str] = []
+        body_linenos: list[int] = []
+        for j in range(idx + 1, len(raw_lines)):
+            nxt = raw_lines[j]
+            if not nxt.strip():
+                continue
+            indent = len(nxt) - len(nxt.lstrip(" "))
+            if indent <= key_indent:
+                break
+            body.append(nxt.strip() if is_block else strip_yaml_comment(nxt).strip())
+            body_linenos.append(j + 1)
+        if not body:
+            continue
+        folded = " ".join(body) if is_block else f"{value} {' '.join(body)}"
+        prefix = m.group(1) + (m.group(2) or "")
+        virtual[lineno] = f"{prefix}if: {folded}"
+        consumed.update(body_linenos)
+    merged = {ln: text for ln, text in code.items() if ln not in consumed}
+    merged.update(virtual)
+    return sorted(merged.items())
 
 
 def _parse_workflow_steps(
@@ -1603,7 +1783,7 @@ def _parse_workflow_steps(
 def _parse_workflow_jobs(raw: str) -> list[dict[str, Any]]:
     """Best-effort structural view of the top-level `jobs:` block in a workflow (#53)."""
     raw_lines = raw.splitlines()
-    code_lines = _workflow_code_lines(raw)
+    code_lines = _workflow_code_lines_with_if_values(raw)
     jobs_lineno: int | None = None
     for lineno, text in code_lines:
         if len(text) - len(text.lstrip(" ")) == 0 and re.match(r"^['\"]?jobs['\"]?\s*:\s*$", text.strip()):
@@ -2453,6 +2633,157 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "      - name: Disabled diagnostic step\n"
                 "        if: false\n"
                 "        run: echo disabled\n",
+            ),
+        )
+
+        # Distinct-review bypass spellings (#55): numeric heredoc delimiters,
+        # block-scalar / multiline-plain `if:` false, arithmetic-shift `<<`
+        # misread as heredoc, and statically-false compound `if:` expressions.
+        def insert_governance_job_if(d: pathlib.Path, if_block: str) -> None:
+            path = d / ci_rel
+            raw = path.read_text(encoding="utf-8")
+            for job in _parse_workflow_jobs(raw):
+                if job["name"] == "governance":
+                    lines = raw.splitlines(keepends=True)
+                    lines.insert(job["start"], if_block)
+                    path.write_text("".join(lines), encoding="utf-8")
+                    return
+            raise AssertionError("self-test seed missing: governance job in ci.yml")
+
+        expect_fail(
+            "neg_klaw_gov_numeric_heredoc_body_only",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<123\n"
+                "          {cmd}\n"
+                "          123\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_numeric_heredoc_doc_ignored",
+            lambda d: append_wf(
+                d,
+                "      - name: Document legacy install command\n"
+                "        run: |\n"
+                "          cat <<123\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          123\n",
+            ),
+        )
+        expect_fail(
+            "neg_klaw_gov_block_scalar_job_if",
+            lambda d: insert_governance_job_if(d, "    if: >\n      false\n"),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_block_scalar_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: |\n"
+                "          false\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_multiline_plain_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{\n"
+                "          false }}\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_multiline_plain_job_if",
+            lambda d: insert_governance_job_if(d, "    if: ${{\n      false }}\n"),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_block_scalar_true_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: >\n"
+                "          true\n"
+                "        run: {cmd}\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_run_script_if_text_ignored",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        run: |\n"
+                "          cat <<'EOF'\n"
+                "          if: >\n"
+                "            false\n"
+                "          EOF\n"
+                "          {cmd}\n",
+            ),
+        )
+        expect_fail(
+            "neg_klaw_gov_arithmetic_shift_hides_malformed",
+            lambda d: append_wf(
+                d,
+                "      - name: Arithmetic shift diagnostic\n"
+                "        run: |\n"
+                "          echo $((x<<echo))\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          echo\n",
+            ),
+            "not `--tag`",
+        )
+        expect_pass(
+            "pos_klaw_gov_arithmetic_shift_then_heredoc_doc",
+            lambda d: append_wf(
+                d,
+                "      - name: Arithmetic shift and document\n"
+                "        run: |\n"
+                "          echo $((1<<2)); cat <<EOF\n"
+                f"          cargo install --git {PINNED_KLAW_GOV_REPO} --tag v0.1.0 klaw-gov\n"
+                "          EOF\n",
+            ),
+        )
+        expect_fail(
+            "neg_klaw_gov_false_and_true_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ false && true }}\n"
+                "        run: {cmd}\n",
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_false_and_expr_job_if",
+            lambda d: insert_governance_job_if(
+                d, "    if: ${{ false && github.ref == 'refs/heads/develop' }}\n"
+            ),
+            "governance pin gate vacuous",
+        )
+        expect_pass(
+            "pos_klaw_gov_true_or_false_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ true || false }}\n"
+                "        run: {cmd}\n",
+            ),
+        )
+        expect_pass(
+            "pos_klaw_gov_unknown_and_true_step_if",
+            lambda d: replace_gov_install_step(
+                d,
+                "      - name: Install klaw-gov\n"
+                "        if: ${{ github.ref == 'refs/heads/develop' && true }}\n"
+                "        run: {cmd}\n",
             ),
         )
         expect_pass(
