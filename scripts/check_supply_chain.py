@@ -29,6 +29,8 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `--locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov`
    (no `--tag`/`--branch` or shell control-operator bypasses), and `SPEC.md` must
    document the same `klaw-lean4/klaw-spec@v2.0.0` (`279ada60fc04653824f82a2191eab00d3f2f5e2d`) baseline.
+   Stale pre-v2 `klaw-spec@v0.*`/`klaw-spec@v1.*` references are rejected anywhere in
+   `SPEC.md`, not only inside the Governance bullet (#53 item 3).
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
@@ -50,6 +52,7 @@ from typing import Any, Callable
 PINNED_KLAW_GOV_REPO = "https://github.com/klaw-lean4/klaw-spec"
 PINNED_KLAW_GOV_TAG = "v2.0.0"
 PINNED_KLAW_GOV_REV = "279ada60fc04653824f82a2191eab00d3f2f5e2d"
+STALE_KLAW_SPEC_REF_RE = re.compile(r"klaw-spec@v(?:0|1)\.[0-9A-Za-z.+-]*")
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ACTION_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -1410,6 +1413,16 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
         return PINNED_KLAW_GOV_REV
 
     spec_lines = spec_path.read_text(encoding="utf-8").splitlines()
+    # Stale pre-v2 klaw-spec references are rejected in the whole file, not only in the
+    # Governance bullet (#53 item 3).
+    for idx, line in enumerate(spec_lines, 1):
+        stale_match = STALE_KLAW_SPEC_REF_RE.search(line)
+        if stale_match:
+            errors.append(
+                f"SPEC.md:{idx}: stale pre-v2 `{stale_match.group(0).rstrip('.')}` reference "
+                f"(expected `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` "
+                f"(`{PINNED_KLAW_GOV_REV}`); #50, #53)"
+            )
     gov_lines = [
         (idx, line.strip())
         for idx, line in enumerate(spec_lines, 1)
@@ -2130,6 +2143,37 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 1,
             ),
             "SPEC.md",
+        )
+        expect_fail(
+            "neg_spec_md_stale_v0_outside_governance_bullet",
+            lambda d: replace_in(
+                d / "SPEC.md",
+                "- **Build Tools**:",
+                "- **Legacy contract**: `klaw-lean4/klaw-spec@v0.1.0`.\n- **Build Tools**:",
+                1,
+            ),
+            "stale pre-v2 `klaw-spec@v0.1.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_v1_in_section_paragraph",
+            lambda d: replace_in(
+                d / "SPEC.md",
+                "## Verification\n",
+                "## Verification\n\nHistorical note: governance was once pinned to "
+                "`klaw-lean4/klaw-spec@v1.0.0`.\n",
+                1,
+            ),
+            "stale pre-v2 `klaw-spec@v1.0.0` reference",
+        )
+        expect_pass(
+            "pos_spec_md_current_v2_outside_governance_bullet",
+            lambda d: replace_in(
+                d / "SPEC.md",
+                "- **Build Tools**:",
+                f"- **Governance tooling**: `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` "
+                f"(`{PINNED_KLAW_GOV_REV}`).\n- **Build Tools**:",
+                1,
+            ),
         )
         expect_pass(
             "pos_klaw_gov_reordered_flags",
