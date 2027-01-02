@@ -29,8 +29,10 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `--locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov`
    (no `--tag`/`--branch` or shell control-operator bypasses), and `SPEC.md` must
    document the same `klaw-lean4/klaw-spec@v2.0.0` (`279ada60fc04653824f82a2191eab00d3f2f5e2d`) baseline.
-   Stale pre-v2 `klaw-spec@v0.*`/`klaw-spec@v1.*` references are rejected anywhere in
-   `SPEC.md`, not only inside the Governance bullet (#53 item 3).
+   Stale pre-v2 `klaw-spec@v0.*`/`klaw-spec@v1.*` references and every other non-pinned
+   `klaw-spec` pin spelling (`.git` suffix, missing or uppercase `v`, dot-less major,
+   pre-release drift, prose `` `klaw-spec` (`vX`) `` form, non-pinned 40-hex revisions) are
+   rejected anywhere in `SPEC.md`, not only inside the Governance bullet (#53 item 3).
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
@@ -52,7 +54,14 @@ from typing import Any, Callable
 PINNED_KLAW_GOV_REPO = "https://github.com/klaw-lean4/klaw-spec"
 PINNED_KLAW_GOV_TAG = "v2.0.0"
 PINNED_KLAW_GOV_REV = "279ada60fc04653824f82a2191eab00d3f2f5e2d"
-STALE_KLAW_SPEC_REF_RE = re.compile(r"klaw-spec@v(?:0|1)\.[0-9A-Za-z.+-]*")
+# Non-canonical `klaw-spec` tag spellings (`.git` suffix, missing/uppercase `v`, dot-less
+# major, pre-release drift) and prose `` `klaw-spec` (`vX`) `` forms are captured and then
+# validated against PINNED_KLAW_GOV_TAG so every stale or non-pinned tag fails closed (#53).
+KLAW_SPEC_TAG_REF_RES = (
+    re.compile(r"klaw-spec(?:\.git)?\s*@\s*`?(?P<tag>[vV]?\d[0-9A-Za-z.+-]*)", re.IGNORECASE),
+    re.compile(r"klaw-spec`?\s*\(\s*`?(?P<tag>[vV]?\d[0-9A-Za-z.+-]*)`?\s*\)", re.IGNORECASE),
+)
+HEX40_REF_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{40}(?![0-9A-Fa-f])")
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ACTION_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -1381,6 +1390,27 @@ def _validate_klaw_gov_install_line(where: str, shell_line: str, errors: list[st
     return ok
 
 
+def _non_pinned_klaw_spec_refs(line: str) -> list[tuple[str, str]]:
+    """Return `(kind, ref)` for each non-pinned `klaw-spec` tag reference on a SPEC.md line."""
+    refs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for pattern in KLAW_SPEC_TAG_REF_RES:
+        for match in pattern.finditer(line):
+            tag = match.group("tag").rstrip(".")
+            if tag == PINNED_KLAW_GOV_TAG or tag.lower() == PINNED_KLAW_GOV_REV:
+                continue
+            if len(tag) == 40 and all(c in "0123456789abcdefABCDEF" for c in tag):
+                continue  # 40-hex revisions are reported by HEX40_REF_RE below
+            ref = f"klaw-spec@{tag}"
+            if ref in seen:
+                continue
+            seen.add(ref)
+            major = tag.lstrip("vV").split(".", 1)[0]
+            kind = "stale pre-v2" if major in ("0", "1") else "non-pinned"
+            refs.append((kind, ref))
+    return refs
+
+
 def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
     """Enforce `klaw-gov` `--rev`/`--locked`/`--force` CI pin and `SPEC.md` baseline parity (#50)."""
     wf_dir = root / ".github" / "workflows"
@@ -1413,13 +1443,22 @@ def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
         return PINNED_KLAW_GOV_REV
 
     spec_lines = spec_path.read_text(encoding="utf-8").splitlines()
-    # Stale pre-v2 klaw-spec references are rejected in the whole file, not only in the
-    # Governance bullet (#53 item 3).
+    # Stale/non-pinned klaw-spec references are rejected in the whole file, not only in the
+    # Governance bullet (#53 item 3); non-canonical tag spellings and stray 40-hex revisions
+    # must fail closed too (validNB-2).
     for idx, line in enumerate(spec_lines, 1):
-        stale_match = STALE_KLAW_SPEC_REF_RE.search(line)
-        if stale_match:
+        for kind, ref in _non_pinned_klaw_spec_refs(line):
             errors.append(
-                f"SPEC.md:{idx}: stale pre-v2 `{stale_match.group(0).rstrip('.')}` reference "
+                f"SPEC.md:{idx}: {kind} `{ref}` reference "
+                f"(expected `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` "
+                f"(`{PINNED_KLAW_GOV_REV}`); #50, #53)"
+            )
+        for rev_match in HEX40_REF_RE.finditer(line):
+            rev = rev_match.group(0)
+            if rev.lower() == PINNED_KLAW_GOV_REV:
+                continue
+            errors.append(
+                f"SPEC.md:{idx}: non-pinned klaw-spec revision `{rev}` reference "
                 f"(expected `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` "
                 f"(`{PINNED_KLAW_GOV_REV}`); #50, #53)"
             )
@@ -1499,8 +1538,11 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         if pos_errs:
             return [f"self-test positive baseline failed: {e}" for e in pos_errs], 0, 0
 
-        def expect_fail(case: str, mutate: Callable[[pathlib.Path], None], expect: str) -> None:
+        def expect_fail(
+            case: str, mutate: Callable[[pathlib.Path], None], expect: str | tuple[str, ...]
+        ) -> None:
             counts["negative"] += 1
+            wants = (expect,) if isinstance(expect, str) else tuple(expect)
             case_dir = base / case
             try:
                 shutil.copytree(pos_dir, case_dir)
@@ -1511,9 +1553,11 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             errs = check_root(case_dir)
             if not errs:
                 failures.append(f"self-test negative control `{case}` unexpectedly passed")
-            elif not any(expect in e for e in errs):
+                return
+            missing = [want for want in wants if not any(want in e for e in errs)]
+            if missing:
                 failures.append(
-                    f"self-test negative control `{case}` failed without expected error {expect!r}: {errs}"
+                    f"self-test negative control `{case}` failed without expected error {missing!r}: {errs}"
                 )
 
         def expect_pass(case: str, mutate: Callable[[pathlib.Path], None]) -> None:
@@ -1553,6 +1597,19 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         seed_engines = seed_pkg.get("engines") if isinstance(seed_pkg, dict) else None
         if not isinstance(seed_engines, dict) or not isinstance(seed_engines.get("node"), str):
             return ["self-test seed missing: web/package.json engines.node"], 0, 0
+
+        spec_seed_lines = (real_root / "SPEC.md").read_text(encoding="utf-8").rstrip("\n").splitlines()
+
+        def spec_anchor_line(needle: str) -> int:
+            for i, seed_line in enumerate(spec_seed_lines, 1):
+                if needle in seed_line:
+                    return i
+            raise AssertionError(f"SPEC.md seed anchor not found: {needle!r}")
+
+        def append_spec_lines(d: pathlib.Path, *new_lines: str) -> None:
+            p = d / "SPEC.md"
+            text = p.read_text(encoding="utf-8").rstrip("\n")
+            p.write_text(text + "\n" + "\n".join(new_lines) + "\n", encoding="utf-8")
 
         def replace_in(path: pathlib.Path, old: str, new: str, count: int = -1) -> None:
             text = path.read_text(encoding="utf-8")
@@ -2152,7 +2209,7 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "- **Legacy contract**: `klaw-lean4/klaw-spec@v0.1.0`.\n- **Build Tools**:",
                 1,
             ),
-            "stale pre-v2 `klaw-spec@v0.1.0` reference",
+            f"SPEC.md:{spec_anchor_line('- **Build Tools**:')}: stale pre-v2 `klaw-spec@v0.1.0` reference",
         )
         expect_fail(
             "neg_spec_md_stale_v1_in_section_paragraph",
@@ -2163,7 +2220,68 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 "`klaw-lean4/klaw-spec@v1.0.0`.\n",
                 1,
             ),
-            "stale pre-v2 `klaw-spec@v1.0.0` reference",
+            f"SPEC.md:{spec_anchor_line('## Verification') + 2}: stale pre-v2 `klaw-spec@v1.0.0` reference",
+        )
+        # validNB-1: backtick-less sentence-final period, two stale refs on one line, and a
+        # second stale line must all be reported with exact 1-based `SPEC.md:<line>:` prefixes
+        # (kills rstrip-dot, 0-based enumerate, and first-hit `break` mutants).
+        spec_append_line = len(spec_seed_lines) + 1
+        expect_fail(
+            "neg_spec_md_stale_sentence_period_and_multiline_all_reported",
+            lambda d: append_spec_lines(
+                d,
+                "Historical pins: klaw-lean4/klaw-spec@v0.1.0. Older: `klaw-lean4/klaw-spec@v1`.",
+                "Another stale pin: klaw-lean4/klaw-spec@v1.0.0.",
+            ),
+            (
+                f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+                f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v1` reference",
+                f"SPEC.md:{spec_append_line + 1}: stale pre-v2 `klaw-spec@v1.0.0` reference",
+            ),
+        )
+        # validNB-2: non-canonical stale spellings (A3-A9) must fail closed with exact lines.
+        expect_fail(
+            "neg_spec_md_stale_dot_git_suffix",
+            lambda d: append_spec_lines(d, "Legacy clone pin: klaw-lean4/klaw-spec.git@v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_missing_v_prefix",
+            lambda d: append_spec_lines(d, "Legacy semver pin: klaw-lean4/klaw-spec@1.0.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@1.0.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_dotless_major_tag",
+            lambda d: append_spec_lines(d, "Legacy major pin: klaw-lean4/klaw-spec@v1."),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v1` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_uppercase_v_tag",
+            lambda d: append_spec_lines(d, "Legacy tag: klaw-lean4/klaw-spec@V0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@V0.1.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_uppercase_repo_name",
+            lambda d: append_spec_lines(d, "Legacy repo casing: KLAW-SPEC@v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_prose_parenthetical",
+            lambda d: append_spec_lines(d, "- **Legacy**: `klaw-spec` (`v0.1.0`) contract."),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_old_40hex_rev_standalone",
+            lambda d: append_spec_lines(
+                d, "Legacy revision: `2670d2956ed19b6203a64683e5bc88a574944634`"
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+        )
+        expect_fail(
+            "neg_spec_md_stale_prerelease_drift",
+            lambda d: append_spec_lines(d, "Drifted tag: klaw-lean4/klaw-spec@v2.0.0-rc.1"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@v2.0.0-rc.1` reference",
         )
         expect_pass(
             "pos_spec_md_current_v2_outside_governance_bullet",
@@ -2173,6 +2291,15 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 f"- **Governance tooling**: `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` "
                 f"(`{PINNED_KLAW_GOV_REV}`).\n- **Build Tools**:",
                 1,
+            ),
+        )
+        expect_pass(
+            "pos_spec_md_unversioned_repo_url_and_pinned_forms",
+            lambda d: append_spec_lines(
+                d,
+                "Upstream repository: https://github.com/klaw-lean4/klaw-spec.git (unversioned).",
+                f"Current pin restated: `klaw-spec` (`{PINNED_KLAW_GOV_TAG}`), "
+                f"rev `{PINNED_KLAW_GOV_REV}`, direct `klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_REV}`.",
             ),
         )
         expect_pass(
