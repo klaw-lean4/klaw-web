@@ -24,6 +24,11 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `.github/actions/`) pins the same exact `node-version` (no `node-version-file`
    in block or flow mappings), and the root package entry of
    `web/package-lock.json` matches `engines`.
+4. Governance binary contract (#50): `.github/workflows/*.{yml,yaml}` must install
+   `klaw-gov` as a standalone simple `cargo install` command pinned to
+   `--locked --force --git https://github.com/klaw-lean4/klaw-spec --rev 279ada60fc04653824f82a2191eab00d3f2f5e2d klaw-gov`
+   (no `--tag`/`--branch` or shell control-operator bypasses), and `SPEC.md` must
+   document the same `klaw-lean4/klaw-spec@v2.0.0` (`279ada60fc04653824f82a2191eab00d3f2f5e2d`) baseline.
 
 Self-tests seed a temporary fixture from the real tree, prove the positive
 baseline passes, prove every negative mutation fails with its expected message,
@@ -36,10 +41,15 @@ import argparse
 import json
 import pathlib
 import re
+import shlex
 import shutil
 import sys
 import tempfile
 from typing import Any, Callable
+
+PINNED_KLAW_GOV_REPO = "https://github.com/klaw-lean4/klaw-spec"
+PINNED_KLAW_GOV_TAG = "v2.0.0"
+PINNED_KLAW_GOV_REV = "279ada60fc04653824f82a2191eab00d3f2f5e2d"
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 ACTION_REF_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
@@ -1156,11 +1166,284 @@ def check_node_contract(root: pathlib.Path, errors: list[str]) -> str | None:
     return version
 
 
+def _collect_workflow_run_shell_lines(raw: str, rel: str, errors: list[str]) -> list[tuple[int, str]]:
+    """Extract `(lineno, shell_line)` entries from every `run:` step in a workflow/action YAML file."""
+    out: list[tuple[int, str]] = []
+    lines = raw.splitlines()
+    in_run_block = False
+    run_parent_indent = -1
+    run_content_indent: int | None = None
+    in_other_block = False
+    other_parent_indent = -1
+    other_content_indent: int | None = None
+    run_key_re = re.compile(r"^['\"]?run['\"]?\s*:(.*)$")
+    any_block_re = re.compile(r":\s*[|>][-+0-9]*\s*$")
+
+    for lineno, line in enumerate(lines, 1):
+        if in_run_block:
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if run_content_indent is None:
+                if indent > run_parent_indent:
+                    run_content_indent = indent
+                    out.append((lineno, line[run_content_indent:]))
+                    continue
+                in_run_block = False
+            elif indent >= run_content_indent:
+                out.append((lineno, line[run_content_indent:]))
+                continue
+            else:
+                in_run_block = False
+                run_content_indent = None
+
+        stripped = strip_yaml_comment(line).rstrip()
+        if not stripped.strip():
+            continue
+        indent = len(stripped) - len(stripped.lstrip(" "))
+
+        if in_other_block:
+            if other_content_indent is None:
+                if indent > other_parent_indent:
+                    other_content_indent = indent
+                    continue
+                in_other_block = False
+            elif indent >= other_content_indent:
+                continue
+            else:
+                in_other_block = False
+                other_content_indent = None
+
+        if _has_yaml_flow_brace(stripped) and _flow_containers_balanced(stripped):
+            for fmap in _extract_flow_mappings(stripped):
+                parsed_fmap = _parse_flow_mapping(fmap)
+                if parsed_fmap is not None and "run" in parsed_fmap:
+                    out.append((lineno, _unquote_uses(_strip_node_props(parsed_fmap["run"]))))
+            continue
+
+        cand = stripped.lstrip(" ")
+        dm = re.match(r"^(\s*)-\s+", stripped)
+        parent_indent = len(dm.group(1)) if dm else indent
+        if cand == "-":
+            cand = ""
+        elif cand.startswith("- "):
+            cand = cand[2:].lstrip(" ")
+        cand = _strip_node_props(cand)
+        m = run_key_re.match(cand)
+        if m:
+            raw_val = _strip_node_props(m.group(1).strip())
+            if re.match(r"^[|>][-+0-9]*$", raw_val):
+                in_run_block = True
+                run_parent_indent = parent_indent
+                run_content_indent = None
+            else:
+                out.append((lineno, _unquote_uses(raw_val) if raw_val else ""))
+            continue
+        if any_block_re.search(stripped):
+            in_other_block = True
+            other_parent_indent = parent_indent
+            other_content_indent = None
+
+    return out
+
+
+def _validate_klaw_gov_install_line(where: str, shell_line: str, errors: list[str]) -> bool:
+    """Validate a shell line installing `klaw-gov` or referencing `klaw-lean4/klaw-spec`."""
+    raw = shell_line.strip()
+    if not raw or raw.startswith("#"):
+        return False
+    try:
+        tokens = shlex.split(raw, comments=True)
+    except ValueError as exc:
+        if "klaw-gov" in raw or "klaw-spec" in raw:
+            errors.append(f"{where}: malformed `klaw-gov` shell quoting: {exc}")
+        return False
+    if not tokens:
+        return False
+
+    mentions_spec_or_install = (
+        any("klaw-spec" in t for t in tokens)
+        or ("klaw-gov" in tokens and ("cargo" in tokens or "install" in tokens))
+        or (len(tokens) >= 2 and tokens[0] != "klaw-gov" and any("klaw-gov" in t for t in tokens))
+    )
+    if not mentions_spec_or_install:
+        return False
+
+    if shell_line.rstrip().endswith("\\"):
+        errors.append(
+            f"{where}: `cargo install ... klaw-gov` must run on a single standalone line without backslash continuation (INV-08)"
+        )
+        return False
+    if "${{" in raw or "$(" in raw or "`" in raw or any(op in raw for op in ("||", "&&", ";", "|", ">", "<")):
+        errors.append(
+            f"{where}: `cargo install ... klaw-gov` must run as a standalone simple command without shell control operators or substitutions (INV-08)"
+        )
+        return False
+    for tok in tokens:
+        if tok == "&" or tok.endswith("&"):
+            errors.append(
+                f"{where}: `cargo install ... klaw-gov` must not run in background (`&` is forbidden; INV-08)"
+            )
+            return False
+
+    if len(tokens) < 2 or tokens[0] != "cargo" or tokens[1] != "install":
+        errors.append(
+            f"{where}: `klaw-gov` installation must invoke `cargo install` directly as a standalone simple command (found `{tokens[0]}`; INV-08)"
+        )
+        return False
+
+    seen_locked = False
+    seen_force = False
+    git_url: str | None = None
+    rev_val: str | None = None
+    crates: list[str] = []
+    i = 2
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--locked":
+            if seen_locked:
+                errors.append(f"{where}: duplicate `--locked` in `cargo install ... klaw-gov`")
+                return False
+            seen_locked = True
+            i += 1
+        elif tok == "--force":
+            if seen_force:
+                errors.append(f"{where}: duplicate `--force` in `cargo install ... klaw-gov`")
+                return False
+            seen_force = True
+            i += 1
+        elif tok == "--git" or tok.startswith("--git="):
+            if git_url is not None:
+                errors.append(f"{where}: duplicate `--git` in `cargo install ... klaw-gov`")
+                return False
+            if tok == "--git":
+                if i + 1 >= len(tokens):
+                    errors.append(f"{where}: `--git` missing repository URL in `cargo install ... klaw-gov`")
+                    return False
+                git_url = tokens[i + 1]
+                i += 2
+            else:
+                git_url = tok.split("=", 1)[1]
+                i += 1
+        elif tok == "--rev" or tok.startswith("--rev="):
+            if rev_val is not None:
+                errors.append(f"{where}: duplicate `--rev` in `cargo install ... klaw-gov`")
+                return False
+            if tok == "--rev":
+                if i + 1 >= len(tokens):
+                    errors.append(f"{where}: `--rev` missing 40-char commit SHA in `cargo install ... klaw-gov`")
+                    return False
+                rev_val = tokens[i + 1]
+                i += 2
+            else:
+                rev_val = tok.split("=", 1)[1]
+                i += 1
+        elif any(tok == f or tok.startswith(f + "=") for f in ("--tag", "--branch", "--path", "--version")):
+            errors.append(
+                f"{where}: `cargo install ... klaw-gov` must pin `--rev {PINNED_KLAW_GOV_REV}`, not `{tok}` (#50, INV-08)"
+            )
+            return False
+        elif tok.startswith("-"):
+            errors.append(
+                f"{where}: unallowlisted flag `{tok}` in `cargo install ... klaw-gov` (#50, INV-08)"
+            )
+            return False
+        else:
+            crates.append(tok)
+            i += 1
+
+    ok = True
+    if not seen_locked:
+        errors.append(f"{where}: `cargo install ... klaw-gov` must include `--locked` (#50, INV-08)")
+        ok = False
+    if not seen_force:
+        errors.append(f"{where}: `cargo install ... klaw-gov` must include `--force` (#50, INV-08)")
+        ok = False
+    if git_url != PINNED_KLAW_GOV_REPO:
+        errors.append(
+            f"{where}: `cargo install ... klaw-gov` must pin `--git {PINNED_KLAW_GOV_REPO}` (found `{git_url}`; #50, INV-08)"
+        )
+        ok = False
+    if rev_val != PINNED_KLAW_GOV_REV:
+        errors.append(
+            f"{where}: `cargo install ... klaw-gov` must pin exact `--rev {PINNED_KLAW_GOV_REV}` "
+            f"(`klaw-spec@{PINNED_KLAW_GOV_TAG}`, found `{rev_val}`; #50, INV-08)"
+        )
+        ok = False
+    if crates != ["klaw-gov"]:
+        errors.append(
+            f"{where}: `cargo install ... klaw-gov` must install exactly `klaw-gov` (found {crates!r}; #50, INV-08)"
+        )
+        ok = False
+    return ok
+
+
+def check_klaw_gov_contract(root: pathlib.Path, errors: list[str]) -> str:
+    """Enforce `klaw-gov` `--rev`/`--locked`/`--force` CI pin and `SPEC.md` baseline parity (#50)."""
+    wf_dir = root / ".github" / "workflows"
+    scan_files: list[tuple[str, pathlib.Path]] = []
+    if wf_dir.is_dir():
+        for p in sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")):
+            scan_files.append((f".github/workflows/{p.name}", p))
+    actions_dir = root / ".github" / "actions"
+    if actions_dir.is_dir():
+        for p in sorted(actions_dir.rglob("action.yml")) + sorted(actions_dir.rglob("action.yaml")):
+            scan_files.append((p.relative_to(root).as_posix(), p))
+
+    install_steps = 0
+    for rel, path in scan_files:
+        raw = path.read_text(encoding="utf-8")
+        for lineno, shell_line in _collect_workflow_run_shell_lines(raw, rel, errors):
+            if _validate_klaw_gov_install_line(f"{rel}:{lineno}", shell_line, errors):
+                install_steps += 1
+
+    if install_steps == 0:
+        errors.append(
+            ".github/workflows: no valid `cargo install --locked --force --git "
+            f"{PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} klaw-gov` step found "
+            "(governance pin gate vacuous; #50, INV-03)"
+        )
+
+    spec_path = root / "SPEC.md"
+    if not spec_path.is_file():
+        errors.append("SPEC.md: missing (governance specification contract cannot be verified; #50, INV-03)")
+        return PINNED_KLAW_GOV_REV
+
+    spec_lines = spec_path.read_text(encoding="utf-8").splitlines()
+    gov_lines = [
+        (idx, line.strip())
+        for idx, line in enumerate(spec_lines, 1)
+        if line.lstrip().startswith("- **Governance**:")
+    ]
+    if len(gov_lines) != 1:
+        errors.append(
+            f"SPEC.md: expected exactly 1 `- **Governance**:` contract bullet (found {len(gov_lines)}; #50, INV-03)"
+        )
+    else:
+        lineno, gov_line = gov_lines[0]
+        expected_tag_ref = f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}`"
+        expected_rev_ref = f"`{PINNED_KLAW_GOV_REV}`"
+        if (
+            "`klaw-gov`" not in gov_line
+            or expected_tag_ref not in gov_line
+            or expected_rev_ref not in gov_line
+            or "klaw-spec@v0." in gov_line
+            or "klaw-spec@v1." in gov_line
+        ):
+            errors.append(
+                f"SPEC.md:{lineno}: Governance contract must match {expected_tag_ref} ({expected_rev_ref}) "
+                f"without stale pre-v2 references (found `{gov_line}`; #50)"
+            )
+
+    return PINNED_KLAW_GOV_REV
+
+
 def check_root(root: pathlib.Path) -> list[str]:
     errors: list[str] = []
     check_workflows(root, errors)
     check_dependabot(root, errors)
     check_node_contract(root, errors)
+    check_klaw_gov_contract(root, errors)
     return errors
 
 
@@ -1171,6 +1454,7 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
     seed_files = [
         ".github/dependabot.yml",
         ".nvmrc",
+        "SPEC.md",
         "web/package.json",
         "web/package-lock.json",
     ]
@@ -1763,6 +2047,96 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 d / ".github" / "dependabot.yml",
                 "updates:\n",
                 "# auto-merge: false is documented only as a comment\nupdates:\n",
+                1,
+            ),
+        )
+
+        # klaw-gov rev/--locked/--force & SPEC.md contract controls (#50, INV-03/INV-08/INV-10)
+        gov_install_line = (
+            f"cargo install --locked --force --git {PINNED_KLAW_GOV_REPO} "
+            f"--rev {PINNED_KLAW_GOV_REV} klaw-gov"
+        )
+        expect_fail(
+            "neg_klaw_gov_missing_install",
+            lambda d: replace_in(d / ci_rel, f"        run: {gov_install_line}\n", "        run: echo skip\n", 1),
+            "governance pin gate vacuous",
+        )
+        expect_fail(
+            "neg_klaw_gov_missing_force",
+            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --locked ", 1),
+            "must include `--force`",
+        )
+        expect_fail(
+            "neg_klaw_gov_missing_locked",
+            lambda d: replace_in(d / ci_rel, "cargo install --locked --force ", "cargo install --force ", 1),
+            "must include `--locked`",
+        )
+        expect_fail(
+            "neg_klaw_gov_wrong_rev",
+            lambda d: replace_in(
+                d / ci_rel,
+                f"--rev {PINNED_KLAW_GOV_REV}",
+                "--rev 2670d2956ed19b6203a64683e5bc88a574944634",
+                1,
+            ),
+            f"must pin exact `--rev {PINNED_KLAW_GOV_REV}`",
+        )
+        expect_fail(
+            "neg_klaw_gov_tag_instead_of_rev",
+            lambda d: replace_in(
+                d / ci_rel,
+                f"--rev {PINNED_KLAW_GOV_REV}",
+                f"--tag {PINNED_KLAW_GOV_TAG}",
+                1,
+            ),
+            "not `--tag`",
+        )
+        expect_fail(
+            "neg_klaw_gov_or_true_bypass",
+            lambda d: replace_in(d / ci_rel, gov_install_line, f"{gov_install_line} || true", 1),
+            "standalone simple command",
+        )
+        expect_fail(
+            "neg_klaw_gov_echo_spoof",
+            lambda d: replace_in(d / ci_rel, gov_install_line, f'echo "{gov_install_line}"', 1),
+            "must invoke `cargo install` directly",
+        )
+        expect_fail(
+            "neg_klaw_gov_wrong_repo",
+            lambda d: replace_in(
+                d / ci_rel,
+                f"--git {PINNED_KLAW_GOV_REPO}",
+                "--git https://github.com/example/klaw-spec",
+                1,
+            ),
+            f"must pin `--git {PINNED_KLAW_GOV_REPO}`",
+        )
+        expect_fail(
+            "neg_spec_md_stale_v0_1_0",
+            lambda d: replace_in(
+                d / "SPEC.md",
+                f"`klaw-lean4/klaw-spec@{PINNED_KLAW_GOV_TAG}` (`{PINNED_KLAW_GOV_REV}`)",
+                "`klaw-lean4/klaw-spec@v0.1.0`",
+                1,
+            ),
+            "SPEC.md",
+        )
+        expect_fail(
+            "neg_spec_md_rev_drift",
+            lambda d: replace_in(
+                d / "SPEC.md",
+                PINNED_KLAW_GOV_REV,
+                "2670d2956ed19b6203a64683e5bc88a574944634",
+                1,
+            ),
+            "SPEC.md",
+        )
+        expect_pass(
+            "pos_klaw_gov_reordered_flags",
+            lambda d: replace_in(
+                d / ci_rel,
+                gov_install_line,
+                f"cargo install klaw-gov --git {PINNED_KLAW_GOV_REPO} --rev {PINNED_KLAW_GOV_REV} --locked --force",
                 1,
             ),
         )
