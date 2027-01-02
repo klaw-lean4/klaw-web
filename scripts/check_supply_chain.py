@@ -2361,17 +2361,23 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 if step_start < 0:
                     raise AssertionError(f"install step start not found above line {lineno}")
                 step_indent = len(lines[step_start]) - len(lines[step_start].lstrip(" "))
-            step_end = max(step_start + 1, idx + 1)
+            min_end = max(step_start + 1, idx + 1)
+            step_end = min_end
             while step_end < len(lines):
                 cand = lines[step_end]
-                if not cand.strip():
+                cand_tok = cand.strip()
+                if not cand_tok or cand_tok.startswith("#"):
                     step_end += 1
                     continue
                 if len(cand) - len(cand.lstrip(" ")) <= step_indent:
                     break
                 step_end += 1
-            while step_end > step_start + 1 and not lines[step_end - 1].strip():
-                step_end -= 1
+            while step_end > min_end:
+                tail_tok = lines[step_end - 1].strip()
+                if not tail_tok or tail_tok.startswith("#"):
+                    step_end -= 1
+                else:
+                    break
             return step_start, step_end, " " * step_indent
 
         def _replace_gov_step(d: pathlib.Path, template: str) -> None:
@@ -2588,6 +2594,69 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 counts["positive"] += 1
                 if is_dquoted:
                     counts["negative"] += 1
+
+        # Round-4 validNB-1 (#issuecomment-8309116644):
+        # Pure YAML comment lines at `indent <= step_indent` (including column 0) AFTER `run:`
+        # followed by a further step key (`env:`) must not truncate `_gov_step_span`, while
+        # trailing inter-step comment headers after the step's last real key must not be swallowed.
+        c16b_post_run_comment_step = (
+            "{ind}- name: Install klaw-gov\n"
+            "{ind}  run: {shell}\n"
+            "{ind}# comment at step_indent after run\n"
+            "# comment at column 0 after run\n"
+            "{ind}  env:\n"
+            '{ind}    KLAW_GOV_STEP_SPAN_SENTINEL: "1"\n'
+            "{ind}# trailing inter-step comment header must be preserved\n"
+        )
+        c16b_dir = base / "pos_klaw_gov_c16b_post_run_comment_before_step_key"
+        try:
+            shutil.copytree(pos_dir, c16b_dir)
+            _replace_gov_step(c16b_dir, c16b_post_run_comment_step)
+            c16b_ci = c16b_dir / ci_rel
+            c16b_seeded = c16b_ci.read_text(encoding="utf-8")
+            try:
+                import yaml as _yaml  # type: ignore[import-untyped]
+            except ImportError:
+                _yaml = None
+            if _yaml is not None:
+                _yaml.safe_load(c16b_seeded)
+            if check_root(c16b_dir):
+                raise AssertionError(
+                    f"c16b post-run comment fixture baseline check_root failed: {check_root(c16b_dir)}"
+                )
+            _replace_gov_step(c16b_dir, c8_flow_step)
+            c16b_replaced = c16b_ci.read_text(encoding="utf-8")
+            if "KLAW_GOV_STEP_SPAN_SENTINEL" in c16b_replaced:
+                raise AssertionError(
+                    "post-`run:` comment truncated `_gov_step_span` and left trailing `env:` orphaned"
+                )
+            if "# trailing inter-step comment header must be preserved" not in c16b_replaced:
+                raise AssertionError(
+                    "`_gov_step_span` swallowed the trailing inter-step comment header"
+                )
+            if _yaml is not None:
+                _yaml.safe_load(c16b_replaced)
+            if check_root(c16b_dir):
+                raise AssertionError(
+                    f"c16b post-replace check_root failed: {check_root(c16b_dir)}"
+                )
+            _find_klaw_gov_install_shell_line(c16b_replaced, ci_rel)
+            mutate_gov_install(c16b_dir, lambda toks: _drop_gov_flag(toks, "--locked"))
+            if _yaml is not None:
+                _yaml.safe_load(c16b_ci.read_text(encoding="utf-8"))
+            c16b_neg_errs = check_root(c16b_dir)
+            if not any("must include" in e and "--locked" in e for e in c16b_neg_errs):
+                raise AssertionError(
+                    f"c16b post-replace `--locked` negative control must be killed: {c16b_neg_errs}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            failures.append(
+                "self-test post-run comment span control "
+                f"`pos_klaw_gov_c16b_post_run_comment_before_step_key` failed: {exc}"
+            )
+        else:
+            counts["positive"] += 1
+            counts["negative"] += 1
 
         # Verify `found 2` vs `found 3` specificity on `_assert_duplicate_install_found_2` (kills M8).
         triple_dir = base / "neg_klaw_gov_triple_install_line_count_check"
