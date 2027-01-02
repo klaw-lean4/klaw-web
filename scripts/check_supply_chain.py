@@ -3521,6 +3521,49 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
             spec_errors=1,
         )
+        # Round-9 validNB-1 (#issuecomment-8312437497): pin the two quote-guard branches of
+        # `_quote_closes_later` (kills M19 always-True and M20 word-internal-apostrophe-as-closer).
+        # An unpaired prose quote (`See '…` / `See "…`) or an opening quote whose only later `'`
+        # is a word-internal apostrophe (`repo's`) must not swallow the `;` separator, otherwise
+        # the earlier other-repo mention exempts the following klaw-spec `--tag`.
+        expect_fail(
+            "neg_spec_md_unpaired_single_quote_prose_other_repo_then_klaw_spec_tag",
+            lambda d: append_spec_lines(
+                d,
+                "See 'pinned example: klaw-lean4/klaw-lean4; cargo install --tag v0.1.0 "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_unpaired_double_quote_prose_other_repo_then_klaw_spec_tag",
+            lambda d: append_spec_lines(
+                d,
+                'See "pinned example: klaw-lean4/klaw-lean4; cargo install --tag v0.1.0 '
+                f'--git {PINNED_KLAW_GOV_REPO} klaw-gov',
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_opening_quote_with_word_internal_apostrophe_then_klaw_spec_tag",
+            lambda d: append_spec_lines(
+                d,
+                "See 'pinned repo's example: klaw-lean4/klaw-lean4; cargo install --tag v0.1.0 "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_unpaired_quote_prose_other_repo_cli_tag",
+            lambda d: append_spec_lines(
+                d,
+                "See 'pinned example: klaw-lean4/klaw-lean4; cargo install --tag v0.1.0 "
+                "--git https://github.com/klaw-lean4/klaw-lean4 klaw-tools",
+            ),
+        )
 
         # INV-10 regression control (#53): equivalent `--git=`/`--rev=` reformatting of the live
         # ci.yml install line must not break seed discovery (previously 9 `mutation seed not found`
