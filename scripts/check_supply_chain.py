@@ -2118,6 +2118,15 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             tokens = shlex.split(shell_line, comments=True)
             mutated = mutate(tokens)
             new_shell = shlex.join(mutated) if isinstance(mutated, list) else mutated
+            # If the live line is double-quoted (`run: "..."`), escape any newly introduced
+            # inner double quotes so YAML stays valid under `yaml.safe_load` (validNB-2).
+            prefix_s = raw_line[:idx].lstrip()
+            if (
+                isinstance(mutated, str)
+                and '"' in new_shell
+                and re.search(r'run\s*:\s*"$', prefix_s)
+            ):
+                new_shell = new_shell.replace("\\", "\\\\").replace('"', '\\"')
             lines[lineno - 1] = raw_line[:idx] + new_shell + raw_line[idx + len(shell_line):]
             path.write_text("".join(lines), encoding="utf-8")
 
@@ -2275,9 +2284,12 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
             failures.append(f"self-test positive control `pos_klaw_gov_reformatted_seed` failed: {exc}")
         else:
+            reformatted_neg_ran = 0
             for case, mutate, expect in gov_cases:
                 if not case.startswith("neg_klaw_gov_"):
                     continue
+                reformatted_neg_ran += 1
+                counts["negative"] += 1
                 reformat_case = base / f"reformat_{case}"
                 try:
                     shutil.copytree(reformat_base, reformat_case)
@@ -2297,6 +2309,10 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                         f"self-test reformatted-seed control `{case}` failed without expected error "
                         f"{expect!r}: {errs}"
                     )
+            if reformatted_neg_ran != 8:
+                failures.append(
+                    f"self-test reformatted-seed control expected 8 neg_klaw_gov_* cases, ran {reformatted_neg_ran}"
+                )
             counts["positive"] += 1
 
         # Canonical synthetic step templates for the three contrast-pair fixtures below.
@@ -2345,7 +2361,7 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 if step_start < 0:
                     raise AssertionError(f"install step start not found above line {lineno}")
                 step_indent = len(lines[step_start]) - len(lines[step_start].lstrip(" "))
-            step_end = step_start + 1
+            step_end = max(step_start + 1, idx + 1)
             while step_end < len(lines):
                 cand = lines[step_end]
                 if not cand.strip():
@@ -2457,6 +2473,20 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
         # discovery-time "expected exactly 1 valid install line" assert. Duplicating the
         # whole install step must make seed discovery fail closed instead of silently
         # rewriting whichever copy it happened to pick.
+        def _assert_duplicate_install_found_2(dup_test_raw: str) -> None:
+            try:
+                dup_found = _find_klaw_gov_install_shell_line(dup_test_raw, ci_rel)
+            except AssertionError as exc:
+                if "expected exactly 1 valid" not in str(exc) or "found 2" not in str(exc):
+                    raise AssertionError(
+                        "duplicate install line must fail closed on the ambiguity guard: "
+                        f"{exc}"
+                    ) from exc
+            else:
+                raise AssertionError(
+                    f"duplicate install line must not resolve to a single seed: {dup_found!r}"
+                )
+
         dup_dir = base / "neg_klaw_gov_duplicate_install_line"
         try:
             shutil.copytree(pos_dir, dup_dir)
@@ -2475,22 +2505,118 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 encoding="utf-8",
             )
             dup_raw = dup_ci.read_text(encoding="utf-8")
-            try:
-                dup_found = _find_klaw_gov_install_shell_line(dup_raw, ci_rel)
-            except AssertionError as exc:
-                if "expected exactly 1 valid" not in str(exc) or "found 2" not in str(exc):
-                    raise AssertionError(
-                        "duplicate install line must fail closed on the ambiguity guard: "
-                        f"{exc}"
-                    ) from exc
-            else:
-                raise AssertionError(
-                    f"duplicate install line must not resolve to a single seed: {dup_found!r}"
-                )
+            _assert_duplicate_install_found_2(dup_raw)
         except Exception as exc:  # noqa: BLE001 - report fixture mutation drift as failure
             failures.append(
                 "self-test duplicate-install control `neg_klaw_gov_duplicate_install_line` failed: "
                 f"{exc}"
+            )
+        else:
+            counts["negative"] += 1
+
+        # Round-3 validNB-1 & validNB-2 (#issuecomment-8305120980):
+        # 1) C16: pure YAML comment at `indent <= step_indent` inside the install step must not
+        #    truncate `_gov_step_span` above `run:` (leaving an orphaned second install line).
+        # 2) C7 compact `- run: <shell>` and C8 flow `- {name: ..., run: "..."}` must work cleanly
+        #    through `_gov_step_span` / `_replace_gov_step` (kills M1 `startswith("- ")` branch).
+        # 3) C1/C8 outer double-quoted `run: "<shell>"` must escape inner quotes on
+        #    `neg_klaw_gov_echo_spoof` so YAML stays valid while `check_root` rejects it.
+        # 4) Triple-install ambiguity (`found 3` vs `found 2`) must be rejected by the exact
+        #    `found 2` check in `neg_klaw_gov_duplicate_install_line` (kills M8).
+        c16_step = (
+            "{ind}- name: Install klaw-gov\n"
+            "{ind}# comment at step_indent inside step\n"
+            "{ind}  run: {shell}\n"
+        )
+        c7_compact_step = "{ind}- run: {shell}\n"
+        c1_dquoted_step = '{ind}- name: Install klaw-gov\n{ind}  run: "{shell}"\n'
+        c8_flow_step = '{ind}- {{name: "Install klaw-gov", run: "{shell}"}}\n'
+        for form_name, form_tpl, is_dquoted in (
+            ("pos_klaw_gov_c16_inner_step_indent_comment", c16_step, False),
+            ("pos_klaw_gov_c7_compact_dash_run_step", c7_compact_step, False),
+            ("pos_klaw_gov_c1_double_quoted_echo_spoof_yaml", c1_dquoted_step, True),
+            ("pos_klaw_gov_c8_flow_double_quoted_echo_spoof_yaml", c8_flow_step, True),
+        ):
+            form_dir = base / form_name
+            try:
+                shutil.copytree(pos_dir, form_dir)
+                _replace_gov_step(form_dir, form_tpl)
+                if check_root(form_dir):
+                    raise AssertionError(f"{form_name} baseline check_root failed: {check_root(form_dir)}")
+                if not is_dquoted:
+                    # Re-replacing from the form exercises `_gov_step_span` on C16 and C7 (`- run:`),
+                    # and calling `_find_klaw_gov_install_shell_line` verifies zero orphaned duplicate
+                    # `run:` line remained behind (kills VNB1_C16 and VNB2_M1).
+                    _replace_gov_step(form_dir, gov_comment_step)
+                    if check_root(form_dir):
+                        raise AssertionError(
+                            f"{form_name} post-_replace_gov_step had orphaned/invalid lines: {check_root(form_dir)}"
+                        )
+                    _find_klaw_gov_install_shell_line(
+                        (form_dir / ci_rel).read_text(encoding="utf-8"), ci_rel
+                    )
+                else:
+                    if form_name == "pos_klaw_gov_c8_flow_double_quoted_echo_spoof_yaml":
+                        c8_span_dir = base / "pos_klaw_gov_c8_flow_span_replace"
+                        shutil.copytree(form_dir, c8_span_dir)
+                        _replace_gov_step(c8_span_dir, gov_comment_step)
+                        if check_root(c8_span_dir):
+                            raise AssertionError(
+                                f"{form_name} post-_replace_gov_step had orphaned/invalid lines: {check_root(c8_span_dir)}"
+                            )
+                        _find_klaw_gov_install_shell_line(
+                            (c8_span_dir / ci_rel).read_text(encoding="utf-8"), ci_rel
+                        )
+                    mutate_gov_install(form_dir, lambda toks: f'echo "{shlex.join(toks)}"')
+                    mut_raw = (form_dir / ci_rel).read_text(encoding="utf-8")
+                    if 'run: "echo \\"' not in mut_raw:
+                        raise AssertionError(
+                            f"double-quoted `run:` must escape inner quotes on echo spoof: {mut_raw!r}"
+                        )
+                    try:
+                        import yaml as _yaml  # type: ignore[import-untyped]
+                    except ImportError:
+                        pass
+                    else:
+                        _yaml.safe_load(mut_raw)
+                    echo_errs = check_root(form_dir)
+                    if not any("must invoke `cargo install` directly" in e for e in echo_errs):
+                        raise AssertionError(f"double-quoted echo spoof must fail closed: {echo_errs}")
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"self-test step-form control `{form_name}` failed: {exc}")
+            else:
+                counts["positive"] += 1
+                if is_dquoted:
+                    counts["negative"] += 1
+
+        # Verify `found 2` vs `found 3` specificity on `_assert_duplicate_install_found_2` (kills M8).
+        triple_dir = base / "neg_klaw_gov_triple_install_line_count_check"
+        try:
+            shutil.copytree(pos_dir, triple_dir)
+            triple_ci = triple_dir / ci_rel
+            t_raw = triple_ci.read_text(encoding="utf-8")
+            t_lines = t_raw.splitlines(keepends=True)
+            t_lineno, _ = _find_klaw_gov_install_shell_line(t_raw, ci_rel)
+            t_start, t_end, _ = _gov_step_span(t_lines, t_lineno)
+            t_step = "".join(t_lines[t_start:t_end])
+            if not t_step.endswith("\n"):
+                t_step += "\n"
+            triple_ci.write_text(
+                "".join(t_lines[:t_end]) + t_step + t_step + "".join(t_lines[t_end:]),
+                encoding="utf-8",
+            )
+            try:
+                _assert_duplicate_install_found_2(triple_ci.read_text(encoding="utf-8"))
+            except AssertionError as exc:
+                if "found 3" not in str(exc):
+                    raise AssertionError(
+                        f"triple install line must be rejected by `found 2` check with `found 3`: {exc}"
+                    ) from exc
+            else:
+                raise AssertionError("triple install line unexpectedly passed `found 2` check")
+        except Exception as exc:  # noqa: BLE001
+            failures.append(
+                f"self-test triple-install control `neg_klaw_gov_triple_install_line_count_check` failed: {exc}"
             )
         else:
             counts["negative"] += 1
