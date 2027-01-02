@@ -1526,12 +1526,47 @@ def _backticked_cli_flag_value_end(span: str, i: int) -> int | None:
     return match.end() if match else None
 
 
+def _is_word_char(ch: str) -> bool:
+    return bool(re.match(r"\w", ch))
+
+
+def _quote_closes_later(span: str, i: int) -> bool:
+    """True when `span[i]` (`'` or `"`) has a matching closing quote later in `span`.
+
+    Quotes without a closing partner (for example a markdown prose quote or an inch mark) are
+    literal characters, not shell quoting; prose apostrophes inside a word (`repo's`, `Don't`)
+    are never closing quotes (validNB-1).
+    """
+    quote = span[i]
+    j = i + 1
+    n = len(span)
+    while j < n:
+        ch = span[j]
+        if quote == '"':
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == '"':
+                return True
+        elif ch == "'" and not (
+            j > 0 and _is_word_char(span[j - 1]) and j + 1 < n and _is_word_char(span[j + 1])
+        ):
+            return True
+        j += 1
+    return False
+
+
 def _command_segments(span: str) -> list[tuple[int, str]]:
     """Split a logical shell span on unquoted shell command separators and prose/invocation boundaries.
 
     A backtick pair immediately after a CLI flag (for example --tag `v0.1.0` or
     --tag=`v0.1.0`) is part of that flag's value and stays in the flag's segment instead of
     splitting the span as markdown prose delimiters do (validNB-1).
+
+    Single/double quotes only open a shell quote span when the quote is not preceded by a word
+    character (markdown prose apostrophes such as `repo's` / `Don't` are not shell quotes) and a
+    matching closing quote exists later in the span; an unpaired prose apostrophe therefore never
+    swallows the separators of the rest of the line (validNB-1, ADV_A1..ADV_A3).
     """
     segs: list[tuple[int, str]] = []
     cur = 0
@@ -1547,11 +1582,15 @@ def _command_segments(span: str) -> list[tuple[int, str]]:
             elif quote == '"' and ch == "\\":
                 esc = True
             elif ch == quote:
-                quote = None
+                if quote == '"' or not (
+                    i > 0 and _is_word_char(span[i - 1]) and i + 1 < n and _is_word_char(span[i + 1])
+                ):
+                    quote = None
             i += 1
             continue
         if ch in ('"', "'"):
-            quote = ch
+            if (i == 0 or not _is_word_char(span[i - 1])) and _quote_closes_later(span, i):
+                quote = ch
             i += 1
             continue
         if ch == "`":
@@ -3269,6 +3308,94 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
                 d,
                 "cargo install --git https://github.com/klaw-lean4/klaw-lean4 --tag \\\n`v0.1.0` klaw-tools",
             ),
+        )
+        # Round-8 validNB-1 (#issuecomment-8311631719): markdown prose apostrophes (`repo's`,
+        # `Don't`, `It's`) must not open a shell quote span and swallow later separators; the
+        # unpaired apostrophe previously merged the whole line into one segment so an earlier
+        # other-repo mention exempted a following klaw-spec --tag/--rev, and an earlier klaw-spec
+        # mention falsely flagged an other-repo CLI example.
+        expect_fail(
+            "neg_spec_md_prose_apostrophe_other_repo_then_klaw_spec_tag",
+            lambda d: append_spec_lines(
+                d,
+                "Other repo's example: klaw-lean4/klaw-lean4; cargo install --tag v0.1.0 "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_prose_apostrophe_other_repo_then_klaw_spec_rev",
+            lambda d: append_spec_lines(
+                d,
+                "Other repo's example: klaw-lean4/klaw-lean4; cargo install "
+                "--rev 2670d2956ed19b6203a64683e5bc88a574944634 "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_prose_apostrophe_its_other_repo_then_klaw_spec_tag",
+            lambda d: append_spec_lines(
+                d,
+                "It's pinned; klaw-lean4/klaw-lean4 cargo install --tag v0.1.0 "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_prose_apostrophe_dont_other_repo_cli_tag",
+            lambda d: append_spec_lines(
+                d,
+                "Don't unpin klaw-spec; cargo install --tag v0.1.0 "
+                "--git https://github.com/klaw-lean4/klaw-lean4 klaw-tools",
+            ),
+        )
+        expect_fail(
+            "neg_spec_md_prose_apostrophe_with_later_quoted_flag_value",
+            lambda d: append_spec_lines(
+                d,
+                "repo's note: klaw-lean4/klaw-lean4; --tag 'v0.1.0' "
+                f"--git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        # Round-8 validNB-2 (#issuecomment-8311631719): _SPEC_GAP's backslash-newline branch
+        # (kills M15) and _CLI_FLAG_SEP's `=`-then-whitespace allowance (kills M16; also locks the
+        # `--tag= <value>` / `--tag = <value>` spellings that the gate has been rejecting).
+        expect_fail(
+            "neg_spec_md_stale_line_continuation_at_tag",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-spec \\", "@v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_stale_line_continuation_parenthetical",
+            lambda d: append_spec_lines(d, "`klaw-spec` \\", "(`v0.1.0`)"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_tag_equals_space_backticked_value",
+            lambda d: append_spec_lines(d, "klaw-spec --tag= `v0.1.0`"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_tag_equals_space_plain_value",
+            lambda d: append_spec_lines(d, "klaw-spec --tag= v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_tag_space_equals_space_value",
+            lambda d: append_spec_lines(d, "klaw-spec --tag = v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
         )
 
     return failures, counts["negative"], counts["positive"]
