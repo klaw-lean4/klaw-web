@@ -33,7 +33,8 @@ Enforces INV-08 (supply-chain pinning), INV-03 (no vacuous pass), and INV-10
    `klaw-spec` pin spelling (`.git` suffix, missing or uppercase `v`, dot-less major,
    pre-release drift, backtick-split `@`, floating branches, short SHAs, prose
    `` `klaw-spec` (`vX`) `` forms including annotated and multi-line parentheses, GitHub
-   `/tree`/`/releases/tag`/`/commit` URL paths, `--tag`/`--branch` flags, and non-pinned
+   `/tree`/`/releases/tag`/`/commit` URL paths, `--tag`/`--branch` flags (including
+   quoted and backticked values, bound per command segment), and non-pinned
    40-hex revisions) are rejected anywhere in `SPEC.md`, not only inside the Governance
    bullet (#53 item 3). A 40-hex revision explicitly bound to a non-`klaw-spec` `owner/repo`
    reference (`actions/checkout@<sha>`, `` `owner/repo@tag` (`<sha>`) ``) belongs to that
@@ -102,6 +103,13 @@ KLAW_SPEC_CLI_FLAG_RE = re.compile(
     rf""")""",
     re.IGNORECASE,
 )
+# A backticked CLI flag value (for example --tag `v0.1.0`) is a value, not a markdown
+# span boundary: `_command_segments` keeps the backtick pair inside the flag's segment
+# so the `bval` alternative above is reachable (validNB-1).
+_CLI_FLAG_BEFORE_BACKTICK_RE = re.compile(
+    r"(?:--tag|--branch|--rev)(?:[ \t]*=[ \t]*|[ \t]+)$", re.IGNORECASE
+)
+_BACKTICKED_CLI_FLAG_VALUE_RE = re.compile(r"`[0-9A-Za-z][0-9A-Za-z._+-]*`")
 _SPEC_ARCHIVE_EXTS = (".tar.gz", ".tgz", ".zip")
 HEX40_REF_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{40}(?![0-9A-Fa-f])")
 # 40-hex revisions explicitly bound to another `owner/repo` reference (`actions/checkout@<sha>`,
@@ -1498,8 +1506,23 @@ def _logical_shell_spans(text: str) -> list[tuple[int, str]]:
     return spans
 
 
+def _backticked_cli_flag_value_end(span: str, i: int) -> int | None:
+    """Return the index after a backticked CLI flag value opening at `i` (for example
+    --tag `v0.1.0`), else `None`.
+    """
+    if not _CLI_FLAG_BEFORE_BACKTICK_RE.search(span[:i]):
+        return None
+    match = _BACKTICKED_CLI_FLAG_VALUE_RE.match(span, i)
+    return match.end() if match else None
+
+
 def _command_segments(span: str) -> list[tuple[int, str]]:
-    """Split a logical shell span on unquoted shell command separators and prose/invocation boundaries."""
+    """Split a logical shell span on unquoted shell command separators and prose/invocation boundaries.
+
+    A backtick pair immediately after a CLI flag (for example --tag `v0.1.0` or
+    --tag=`v0.1.0`) is part of that flag's value and stays in the flag's segment instead of
+    splitting the span as markdown prose delimiters do (validNB-1).
+    """
     segs: list[tuple[int, str]] = []
     cur = 0
     quote: str | None = None
@@ -1521,6 +1544,11 @@ def _command_segments(span: str) -> list[tuple[int, str]]:
             quote = ch
             i += 1
             continue
+        if ch == "`":
+            value_end = _backticked_cli_flag_value_end(span, i)
+            if value_end is not None:
+                i = value_end
+                continue
         if ch in ("`", ";", "|", "&", "\r") or (
             ch == ":" and (i + 1 >= n or span[i + 1].isspace())
         ):
@@ -3004,6 +3032,133 @@ def run_self_tests(real_root: pathlib.Path) -> tuple[list[str], int, int]:
             f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
             "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
             spec_errors=1,
+        )
+        # Round-6 validNB-1 (#issuecomment-8308462390): a backticked CLI flag value
+        # (--tag `v0.1.0`, --branch `develop`, --tag=`v0.1.0`, --rev `<40hex>`) must stay
+        # in the flag's command segment so the `bval` group of KLAW_SPEC_CLI_FLAG_RE is
+        # reachable (kills the `bval`-removal mutant). Other repos' backticked flag values
+        # (including a backticked `--rev <40hex>` exemption) must pass without false positives.
+        expect_fail(
+            "neg_spec_md_cli_backticked_tag",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} --tag `v0.1.0` klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_backticked_branch",
+            lambda d: append_spec_lines(d, "klaw-spec --branch `develop`"),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@develop` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_backticked_tag_equals",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} --tag=`v0.1.0` klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_backticked_non_pinned_40hex_rev",
+            lambda d: append_spec_lines(
+                d,
+                f"cargo install --git {PINNED_KLAW_GOV_REPO} "
+                "--rev `2670d2956ed19b6203a64683e5bc88a574944634` klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned klaw-spec revision "
+            "`2670d2956ed19b6203a64683e5bc88a574944634` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_other_repo_backticked_cli_flags",
+            lambda d: append_spec_lines(
+                d,
+                "Other backticked tag: cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+                "--tag `v0.1.0` klaw-tools",
+                "Other backticked branch: git clone --branch `develop` "
+                "https://github.com/klaw-lean4/klaw-web.git",
+                "Other backticked rev: cargo install --git https://github.com/klaw-lean4/klaw-lean4 "
+                "--rev `333333333323456789abcdef0123456789abcdef` klaw-tools",
+            ),
+        )
+        # Round-6 validNB-2 (#issuecomment-8308462390): pin the per-segment binding precision
+        # that the self-tests did not cover (kills the 6 remaining SURVIVED mutants: backtick,
+        # `;`/`|`/`&`, and colon segment separators, `cargo install`/`git clone` invocation
+        # boundaries, and nearest-before / nearest-after binding direction). Each probe puts an
+        # other-repo mention before the boundary and a klaw-spec mention after the flag, so the
+        # flag is only bound to klaw-spec when the boundary is honored.
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_backtick_separator",
+            lambda d: append_spec_lines(d, "`klaw-lean4/klaw-lean4` --tag v0.1.0 klaw-spec"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_semicolon_separator",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-lean4; --tag v0.1.0 klaw-spec"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_pipe_separator",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-lean4 | --tag v0.1.0 klaw-spec"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_ampersand_separator",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-lean4 & --tag v0.1.0 klaw-spec"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_colon_separator",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-lean4: --tag v0.1.0 klaw-spec"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_cargo_install_boundary",
+            lambda d: append_spec_lines(
+                d,
+                f"klaw-lean4/klaw-lean4 cargo install --tag v0.1.0 --git {PINNED_KLAW_GOV_REPO} klaw-gov",
+            ),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_binds_after_git_clone_boundary",
+            lambda d: append_spec_lines(
+                d,
+                "klaw-lean4/klaw-lean4 git clone --branch develop "
+                "https://github.com/klaw-lean4/klaw-spec.git",
+            ),
+            f"SPEC.md:{spec_append_line}: non-pinned `klaw-spec@develop` reference",
+            spec_errors=1,
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_nearest_before_is_klaw_spec",
+            lambda d: append_spec_lines(d, "klaw-lean4/klaw-lean4, klaw-spec --tag v0.1.0"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_cli_flag_nearest_before_is_other_repo",
+            lambda d: append_spec_lines(d, "klaw-spec, klaw-lean4/klaw-lean4 --tag v0.1.0"),
+        )
+        expect_fail(
+            "neg_spec_md_cli_flag_nearest_after_is_klaw_spec",
+            lambda d: append_spec_lines(d, "--tag v0.1.0 klaw-spec, klaw-lean4/klaw-lean4"),
+            f"SPEC.md:{spec_append_line}: stale pre-v2 `klaw-spec@v0.1.0` reference",
+            spec_errors=1,
+        )
+        expect_pass(
+            "pos_spec_md_cli_flag_nearest_after_is_other_repo",
+            lambda d: append_spec_lines(d, "--tag v0.1.0 klaw-lean4/klaw-lean4, klaw-spec"),
         )
 
     return failures, counts["negative"], counts["positive"]
